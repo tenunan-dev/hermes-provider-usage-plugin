@@ -31,7 +31,7 @@ function useSummary(load) {
 }
 
 function displayValue(p) {
-  if (!p.ok || !Number.isFinite(p.value)) return 'Unavailable'
+  if (!p.ok || !Number.isFinite(p.value)) return `Unavailable${p.unit ? ` · ${p.unit}` : ''}`
   if (p.unit === '%') return `${Math.round(p.value)}% used`
   if (p.unit === 'credits') return `${Number(p.value).toFixed(2)} credits`
   if (p.unit === 'USD') return `$${Number(p.value).toFixed(2)} USD`
@@ -39,8 +39,81 @@ function displayValue(p) {
 }
 
 function usagePercent(p) {
-  if (!p.ok || p.unit !== '%' || !Number.isFinite(p.value)) return null
-  return Math.max(0, Math.min(100, p.value))
+  if (!p.ok || p.error) return null
+  const value = p.primary_usage_percent ?? (p.unit === '%' ? p.value : null)
+  return Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : null
+}
+
+function usageColor(percent) {
+  return percent >= 90 ? 'var(--ui-danger, var(--dt-destructive))' : percent >= 60 ? 'var(--ui-accent)' : 'var(--ui-success)'
+}
+
+function providerStatus(p) {
+  if (!p.ok || p.error) return { color: 'var(--ui-danger, var(--dt-destructive))', label: 'Unavailable' }
+  if (p.limit_reached) return { color: 'var(--ui-danger, var(--dt-destructive))', label: 'Rate limit reached' }
+  const windows = [usagePercent(p), p.weekly_usage_percent].filter(Number.isFinite)
+  if (windows.length) {
+    const highest = Math.max(...windows)
+    return { color: usageColor(highest), label: highest >= 90 ? 'High usage' : highest >= 60 ? 'Moderate usage' : 'Low usage' }
+  }
+  if (Number.isFinite(p.value)) {
+    return p.kind === 'balance' && p.value <= 0
+      ? { color: 'var(--ui-danger, var(--dt-destructive))', label: 'Balance depleted' }
+      : { color: 'var(--ui-success)', label: 'Healthy' }
+  }
+  return { color: 'var(--ui-accent)', label: 'Usage unavailable' }
+}
+
+function formatDate(value) {
+  if (typeof value !== 'string' || !value.trim()) return null
+  const dateOnly = /^\d{4}-\d{2}-\d{2}$/.test(value)
+  const date = new Date(dateOnly ? `${value}T00:00:00Z` : value)
+  if (!Number.isFinite(date.getTime())) return null
+  return new Intl.DateTimeFormat(undefined, dateOnly
+    ? { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }
+    : { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' }
+  ).format(date)
+}
+
+function ProviderMetadata({ p }) {
+  const entries = [
+    ['Next reset', formatDate(p.next_reset_at)],
+    ['Weekly reset', formatDate(p.weekly_reset_at)],
+    ['Plan', typeof p.plan === 'string' ? p.plan.trim() : null],
+    ['Renews', formatDate(p.renewal_at)],
+  ].filter(([, value]) => value)
+  if (!entries.length) return null
+  return jsx('dl', {
+    style: { display: 'grid', gridTemplateColumns: '5.5rem minmax(0, 1fr)', columnGap: 8, rowGap: 3, margin: 0, fontSize: '0.6875rem', lineHeight: 1.4 },
+    children: entries.flatMap(([label, value]) => [
+      jsx('dt', { style: { color: 'var(--ui-text-tertiary)' }, children: label }, `${label}-label`),
+      jsx('dd', { style: { margin: 0, color: 'var(--ui-text-secondary)', overflowWrap: 'anywhere' }, children: value }, label),
+    ]),
+  })
+}
+
+function UsageBar({ provider, label, value }) {
+  if (!Number.isFinite(value)) return null
+  const percent = Math.max(0, Math.min(100, value))
+  return jsxs('div', {
+    style: { display: 'grid', gridTemplateColumns: '3.25rem minmax(0, 1fr) 4.5rem', alignItems: 'center', gap: 8, fontSize: '0.625rem', color: 'var(--ui-text-secondary)' },
+    children: [
+      jsx('span', { children: label }),
+      jsx('div', {
+        role: 'progressbar',
+        'aria-label': `${provider} ${label.toLowerCase()} usage`,
+        'aria-valuemin': 0,
+        'aria-valuemax': 100,
+        'aria-valuenow': percent,
+        'aria-valuetext': `${Math.round(value)}% used`,
+        style: { height: 5, overflow: 'hidden', borderRadius: 999, background: 'var(--ui-stroke-tertiary)' },
+        children: jsx('div', {
+          style: { height: '100%', borderRadius: 'inherit', background: usageColor(value), width: `${percent}%` },
+        }),
+      }),
+      jsx('span', { style: { textAlign: 'right', fontVariantNumeric: 'tabular-nums' }, children: `${Math.round(value)}% used` }),
+    ],
+  })
 }
 
 // Provider failures can contain raw API responses. Only render safe, local copy.
@@ -68,47 +141,55 @@ function balanceSummary(providers) {
 
 function ProviderDetailRow({ p }) {
   const percent = usagePercent(p)
+  const status = providerStatus(p)
+  const failed = !p.ok || p.error
+  const showDetail = p.primary_usage_percent === undefined
+    || (p.kind === 'balance' && !p.plan && !p.renewal_at)
+    || (p.id === 'opencode' && /monthly/.test(p.detail || ''))
   return jsxs('div', {
     className: 'flex flex-col gap-1.5 border-b border-(--ui-stroke-tertiary) py-2.5 last:border-b-0',
     children: [
       jsxs('div', {
-        className: 'flex items-baseline justify-between gap-3',
+        style: { display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', flexWrap: 'wrap', gap: '4px 12px' },
         children: [
-          jsx('span', {
+          jsxs('span', {
             className: 'min-w-0 text-[0.75rem] font-medium text-(--ui-text-secondary)',
-            style: { overflowWrap: 'anywhere' },
-            children: p.label,
+            style: { display: 'inline-flex', alignItems: 'center', gap: 6, overflowWrap: 'anywhere' },
+            children: [
+              jsx('span', {
+                role: 'img',
+                'aria-label': status.label,
+                title: status.label,
+                style: { width: 6, height: 6, flexShrink: 0, borderRadius: '50%', background: status.color },
+              }),
+              p.label,
+            ],
           }),
           jsx('span', {
-            className: cn(
-              'shrink-0 text-[0.75rem] font-medium tabular-nums',
-              p.ok ? 'text-(--ui-accent)' : 'text-(--ui-text-tertiary)'
-            ),
+            className: 'text-[0.75rem] font-medium tabular-nums',
+            style: { color: status.color },
             children: displayValue(p),
           }),
         ],
       }),
-      percent !== null
-        ? jsx('div', {
-            role: 'progressbar',
-            'aria-label': `${p.label} usage`,
-            'aria-valuemin': 0,
-            'aria-valuemax': 100,
-            'aria-valuenow': percent,
-            'aria-valuetext': displayValue(p),
-            style: { height: 6, overflow: 'hidden', borderRadius: 999, background: 'var(--ui-stroke-tertiary)' },
-            children: jsx('div', {
-              style: { height: '100%', borderRadius: 'inherit', background: 'var(--ui-accent)', width: `${percent}%` },
-            }),
-          })
-        : null,
-      jsx('div', {
-        className: 'text-[0.6875rem] leading-snug text-(--ui-text-secondary)',
-        style: { overflowWrap: 'anywhere' },
-        children: !p.ok || p.error
-          ? `Error: ${providerError(p.error)}`
-          : (p.detail || `${p.kind === 'usage' ? 'Usage' : 'Remaining balance'} · ${p.unit || 'unit unavailable'}`),
+      jsx(UsageBar, { provider: p.label, label: '5-hour', value: percent }),
+      jsx(UsageBar, { provider: p.label, label: 'Weekly', value: failed ? null : p.weekly_usage_percent }),
+      failed ? jsx('div', {
+        className: 'text-[0.6875rem] leading-snug',
+        style: { color: 'var(--ui-danger, var(--dt-destructive))', overflowWrap: 'anywhere' },
+        children: providerError(p.error),
+      }) : jsxs('div', {
+        style: { display: 'flex', flexDirection: 'column', gap: 4 },
+        children: [
+          // Keep legacy details and balance/cap information without repeating metadata.
+          p.detail && showDetail ? jsx('div', {
+            className: 'text-[0.6875rem] leading-snug text-(--ui-text-secondary)',
+            style: { overflowWrap: 'anywhere' },
+            children: p.detail,
+          }) : null,
+        ],
       }),
+      jsx(ProviderMetadata, { p }),
     ],
   })
 }
@@ -208,7 +289,7 @@ function Chip({ load }) {
           background: 'var(--ui-bg-elevated)',
           border: '1px solid var(--ui-stroke-secondary)',
           borderRadius: 8,
-          boxShadow: '0 8px 28px rgb(0 0 0 / 0.3)',
+          boxShadow: 'var(--shadow-md)',
         },
         children: jsx(ProviderDetails, {
           data,

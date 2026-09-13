@@ -1,0 +1,29 @@
+# Local credentials and secrets
+.env
+.env.*
+!.env.example
+**/auth.json
+**/.credentials.json
+*.pem
+*.key
+
+# Local Hermes/runtime state
+.hermes/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+.venv/
+venv/
+
+# macOS / editor files
+.DS_Store
+.vscode/
+.idea/
+
+# Build and test output
+coverage/
+dist/
+build/

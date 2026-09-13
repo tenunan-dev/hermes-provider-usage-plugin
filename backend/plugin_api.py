@@ -5,13 +5,19 @@
 #
 # Provider adapters return a normalised dict:
 #   {"id", "label", "kind": "balance"|"usage", "value": float, "unit": str,
-#    "detail": str, "ok": bool, "error": str|None, "ts": iso}
+#    "detail": str, "ok": bool, "error": str|None, "ts": iso,
+#    "plan": str|None, "renewal_at": iso|None, "next_reset_at": iso|None,
+#    "weekly_reset_at": iso|None, "primary_usage_percent": float|None,
+#    "weekly_usage_percent": float|None, "limit_reached": bool}
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
+import urllib.error
 import urllib.request
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +27,79 @@ router = APIRouter()
 
 CACHE_TTL = 120  # seconds
 _cache: dict[str, tuple[float, Any]] = {}
+
+
+def _dict(value: Any) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        number = float(value)
+        return number if math.isfinite(number) else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def _iso_date(value: Any) -> str | None:
+    """Normalize ISO dates/times or Unix seconds/milliseconds to JSON-safe UTC.
+
+    Preserve date-only values so clients do not shift a renewal to another day.
+    Naive timestamps are treated as UTC; invalid/missing dates stay null.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, datetime):
+            parsed = value
+        elif isinstance(value, date):
+            return value.isoformat()
+        elif (number := _number(value)) is not None:
+            parsed = datetime.fromtimestamp(number / 1000 if abs(number) >= 1e11 else number, timezone.utc)
+        elif isinstance(value, str) and value.strip():
+            value = value.strip()
+            if len(value) == 10:
+                return date.fromisoformat(value).isoformat()
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        else:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
+def _reset(window: dict, observed_at: float | None = None) -> str | None:
+    for field in ("resets_at", "reset_at", "resetsAt", "resetAt"):
+        raw = window.get(field)
+        numeric = _number(raw)
+        # Some APIs use 0 to mean that no reset is scheduled.
+        if numeric is not None and numeric <= 0:
+            continue
+        normalized = _iso_date(raw)
+        if normalized is not None:
+            return normalized
+    seconds = _number(window.get("reset_after_seconds"))
+    base = time.time() if observed_at is None else observed_at
+    return _iso_date(base + seconds) if seconds is not None and seconds > 0 else None
+
+
+def _plan(value: Any) -> str | None:
+    if isinstance(value, dict):
+        value = value.get("name")  # Never stringify subscription/auth objects.
+    return value.strip()[:100] if isinstance(value, str) and value.strip() else None
+
+
+def _safe_error(error: Exception) -> str:
+    if isinstance(error, urllib.error.HTTPError):
+        return f"provider request failed (HTTP {error.code})"
+    if isinstance(error, TimeoutError):
+        return "provider request timed out"
+    return "provider data unavailable"
+
 
 def _hermes_home() -> Path:
     """Active Hermes home. Prefers the runtime's own resolver so the plugin works
@@ -97,17 +176,24 @@ def _cached(key: str, fn):
         return hit[1]
     try:
         val = fn()
-    except Exception as e:  # noqa: BLE001 - surface error to UI
-        val = {"ok": False, "error": str(e)[:200]}
+    except Exception as e:  # noqa: BLE001 - never expose exception payloads
+        val = {"ok": False, "error": _safe_error(e)}
     _cache[key] = (now, val)
     return val
 
 
-def _result(pid: str, label: str, kind: str, value, unit: str, detail: str = "", error: str | None = None) -> dict:
+def _result(pid: str, label: str, kind: str, value, unit: str, detail: str = "", error: str | None = None,
+            *, plan=None, renewal_at=None, next_reset_at=None, weekly_reset_at=None,
+            primary_usage_percent=None, weekly_usage_percent=None, limit_reached=False) -> dict:
     return {
         "id": pid, "label": label, "kind": kind,
-        "value": value, "unit": unit, "detail": detail,
+        "value": _number(value), "unit": unit, "detail": detail,
         "ok": error is None, "error": error, "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "plan": _plan(plan), "renewal_at": _iso_date(renewal_at),
+        "next_reset_at": _iso_date(next_reset_at), "weekly_reset_at": _iso_date(weekly_reset_at),
+        "primary_usage_percent": _number(primary_usage_percent),
+        "weekly_usage_percent": _number(weekly_usage_percent),
+        "limit_reached": limit_reached is True,
     }
 
 
@@ -120,12 +206,12 @@ def deepseek() -> dict:
     d = _cached("deepseek", lambda: _get(
         "https://api.deepseek.com/user/balance",
         {"Authorization": f"Bearer {key}"}))
-    if "balance_infos" not in d:
-        return _result("deepseek", "DeepSeek", "balance", None, "USD", error=str(d)[:200])
-    bal = d["balance_infos"][0]
+    if not isinstance(d, dict) or not isinstance(d.get("balance_infos"), list) or not d["balance_infos"]:
+        return _result("deepseek", "DeepSeek", "balance", None, "USD", error="provider data unavailable")
+    bal = _dict(d["balance_infos"][0])
     return _result("deepseek", "DeepSeek", "balance",
-                   float(bal["total_balance"]), bal["currency"],
-                   f"avail {bal.get('granted_balance')}, pending {bal.get('topped_up_balance')}")
+                   _number(bal.get("total_balance")), bal.get("currency") if bal.get("currency") in ("USD", "CNY") else "USD",
+                   f"avail {_number(bal.get('granted_balance'))}, pending {_number(bal.get('topped_up_balance'))}")
 
 
 def openrouter() -> dict:
@@ -135,11 +221,11 @@ def openrouter() -> dict:
     d = _cached("openrouter", lambda: _get(
         "https://openrouter.ai/api/v1/key",
         {"Authorization": f"Bearer {key}"}))
-    if "data" not in d:
-        return _result("openrouter", "OpenRouter", "balance", None, "USD", error=str(d)[:200])
+    if not isinstance(d, dict) or not isinstance(d.get("data"), dict):
+        return _result("openrouter", "OpenRouter", "balance", None, "USD", error="provider data unavailable")
     data = d["data"]
-    limit = data.get("limit")
-    used = data.get("usage", 0.0)
+    limit = _number(data.get("limit"))
+    used = _number(data.get("usage")) or 0.0
     remaining = (limit - used) if limit is not None else None
     return _result("openrouter", "OpenRouter", "balance",
                    remaining, "USD", f"used ${used:.2f}" + (f" / ${limit:.2f}" if limit else " (unlimited)"))
@@ -165,14 +251,15 @@ def nous() -> dict:
     d = _cached("nous", lambda: _get(f"{base}/api/oauth/account",
                                      {"Authorization": f"Bearer {tok}"}))
     if not isinstance(d, dict) or "paid_service_access" not in d:
-        return _result("nous", "Nous Portal", "balance", None, "credits", error=str(d)[:200])
-    paid = d.get("paid_service_access") or {}
-    sub = d.get("subscription") or {}
-    total = paid.get("total_usable_credits")
+        return _result("nous", "Nous Portal", "balance", None, "credits", error="provider data unavailable")
+    paid = _dict(d.get("paid_service_access"))
+    sub = _dict(d.get("subscription"))
+    total = _number(paid.get("total_usable_credits"))
     if total is None:
-        return _result("nous", "Nous Portal", "balance", None, "credits", error=str(d)[:200])
-    detail = (f"plan {sub.get('plan', '?')}, renews {str(sub.get('current_period_end', '?'))[:10]}")
-    return _result("nous", "Nous Portal", "balance", round(total, 2), "USD", detail)
+        return _result("nous", "Nous Portal", "balance", None, "credits", error="provider data unavailable")
+    detail = f"plan {_plan(sub.get('plan')) or '?'}, renews {(_iso_date(sub.get('current_period_end')) or '?')[:10]}"
+    return _result("nous", "Nous Portal", "balance", round(total, 2), "USD", detail,
+                   plan=sub.get("plan"), renewal_at=sub.get("current_period_end"))
 
 
 def claude() -> dict:
@@ -184,10 +271,12 @@ def claude() -> dict:
     token = _key("CLAUDE_CODE_OAUTH_TOKEN")
     tok_path = Path.home() / ".claude" / ".credentials.json"
     expires_at = None
+    plan = None
     if not token:
         try:
             auth = json.loads(tok_path.read_text())
-            oauth = auth.get("claudeAiOauth", {}) or {}
+            oauth = _dict(_dict(auth).get("claudeAiOauth"))
+            plan = _plan(oauth.get("subscriptionType"))
             token = oauth.get("accessToken")
             expires_at = oauth.get("expiresAt")  # unix ms
         except (OSError, AttributeError, json.JSONDecodeError):
@@ -196,7 +285,7 @@ def claude() -> dict:
         return _result("claude", "Claude", "usage", None, "%", error="no OAuth token")
     if isinstance(expires_at, (int, float)) and expires_at < time.time() * 1000:
         return _result("claude", "Claude", "usage", None, "%",
-                       error="token expired — run `claude` once to refresh")
+                       error="token expired — run `claude` once to refresh", plan=plan)
 
     def _fetch():
         req = urllib.request.Request(
@@ -207,15 +296,22 @@ def claude() -> dict:
             return json.loads(resp.read().decode())
 
     d = _cached("claude", _fetch)
-    if not isinstance(d, dict) or "five_hour" not in d:
-        return _result("claude", "Claude", "usage", None, "%", error=str(d)[:200])
-    five = d.get("five_hour") or {}
-    week = d.get("seven_day") or {}
-    util = five.get("utilization")
-    pct = round(util * 100, 1) if isinstance(util, (int, float)) else None
-    detail = (f"5h {pct}%, weekly {round(week.get('utilization', 0) * 100, 1)}%"
-              if week else f"5h {pct}%")
-    return _result("claude", "Claude", "usage", pct, "%", detail)
+    if not isinstance(d, dict) or not any(k in d for k in ("five_hour", "seven_day")):
+        return _result("claude", "Claude", "usage", None, "%", error="provider data unavailable", plan=plan)
+    five = _dict(d.get("five_hour"))
+    week = _dict(d.get("seven_day"))
+    util = _number(five.get("utilization"))
+    weekly_util = _number(week.get("utilization"))
+    # OAuth usage returns percentages (unlike the fractional rate-limit headers).
+    pct = round(util, 1) if util is not None else None
+    weekly_pct = round(weekly_util, 1) if weekly_util is not None else None
+    detail = f"5h {pct}%" + (f", weekly {weekly_pct}%" if week else "")
+    sub = _dict(d.get("subscription"))
+    return _result("claude", "Claude", "usage", pct, "%", detail,
+                   plan=d.get("plan_type") or d.get("plan") or sub.get("plan") or plan,
+                   renewal_at=sub.get("current_period_end"),
+                   next_reset_at=_reset(five), weekly_reset_at=_reset(week),
+                   primary_usage_percent=pct, weekly_usage_percent=weekly_pct)
 
 
 def codex() -> dict:
@@ -239,14 +335,19 @@ def codex() -> dict:
             return json.loads(resp.read().decode())
 
     d = _cached("codex", _fetch)
-    if "rate_limit" not in d:
-        return _result("codex", "Codex", "usage", None, "%", error=str(d)[:200])
-    rl = d.get("rate_limit", {})
-    five = rl.get("primary_window") or {}
-    week = rl.get("secondary_window") or {}
-    detail = (f"5h {five.get('used_percent')}%, weekly {week.get('used_percent')}%, "
-              f"plan {d.get('plan_type', '?')}")
-    return _result("codex", "Codex", "usage", five.get("used_percent"), "%", detail)
+    if not isinstance(d, dict) or "rate_limit" not in d:
+        return _result("codex", "Codex", "usage", None, "%", error="provider data unavailable")
+    rl = _dict(d.get("rate_limit"))
+    five = _dict(rl.get("primary_window"))
+    week = _dict(rl.get("secondary_window"))
+    pct, weekly_pct = _number(five.get("used_percent")), _number(week.get("used_percent"))
+    observed_at = _cache.get("codex", (time.time(), None))[0]
+    detail = f"5h {pct}%, weekly {weekly_pct}%, plan {_plan(d.get('plan_type')) or '?'}"
+    return _result("codex", "Codex", "usage", pct, "%", detail,
+                   plan=d.get("plan_type"), renewal_at=_dict(d.get("subscription")).get("current_period_end"),
+                   next_reset_at=_reset(five, observed_at), weekly_reset_at=_reset(week, observed_at),
+                   primary_usage_percent=pct, weekly_usage_percent=weekly_pct,
+                   limit_reached=rl.get("limit_reached"))
 
 
 def opencode() -> dict:
@@ -265,17 +366,22 @@ def opencode() -> dict:
     d = _cached("opencode", lambda: _get(
         "https://opencode.ai/zen/go/v1/usage",
         {"Authorization": f"Bearer {key}"}))
-    usage = (d.get("usage") or {}) if isinstance(d, dict) else {}
-    rolling = usage.get("rolling") or {}
-    if not rolling:
-        return _result("opencode", "OpenCode", "usage", None, "%", error=str(d)[:200])
-    weekly = usage.get("weekly") or {}
-    monthly = usage.get("monthly") or {}
-    pct = rolling.get("percent")
-    detail = f"5h {pct}%, weekly {weekly.get('percent', '—')}%"
+    usage = _dict(_dict(d).get("usage"))
+    rolling = _dict(usage.get("rolling"))
+    if not usage:
+        return _result("opencode", "OpenCode", "usage", None, "%", error="provider data unavailable")
+    weekly = _dict(usage.get("weekly"))
+    monthly = _dict(usage.get("monthly"))
+    pct = _number(rolling.get("percent"))
+    detail = f"5h {pct}%, weekly {_number(weekly.get('percent'))}%"
     if monthly.get("status") == "rate-limited":
-        detail += f" (monthly {monthly.get('percent')}% — limited)"
-    return _result("opencode", "OpenCode", "usage", pct, "%", detail)
+        detail += f" (monthly {_number(monthly.get('percent'))}% — limited)"
+    return _result("opencode", "OpenCode", "usage", pct, "%", detail,
+                   plan=d.get("plan") or _dict(d.get("subscription")).get("plan"),
+                   renewal_at=_dict(d.get("subscription")).get("current_period_end"),
+                   next_reset_at=_reset(rolling), weekly_reset_at=_reset(weekly),
+                   primary_usage_percent=pct, weekly_usage_percent=weekly.get("percent"),
+                   limit_reached=any(w.get("status") == "rate-limited" for w in (rolling, weekly, monthly)))
 
 
 def commandcode() -> dict:
@@ -302,15 +408,25 @@ def commandcode() -> dict:
             return json.loads(resp.read().decode())
 
     d = _cached("commandcode", _fetch)
-    credits = (d.get("credits") or {}) if isinstance(d, dict) else {}
+    credits = _dict(_dict(d).get("credits"))
     if not credits:
-        return _result("commandcode", "CommandCode", "balance", None, "credits", error=str(d)[:200])
-    total = sum(v for v in (credits.get("monthlyCredits"), credits.get("purchasedCredits"),
-                            credits.get("freeCredits")) if isinstance(v, (int, float)))
-    wl = d.get("windowLimits") or {}
-    five = wl.get("fiveHour") or {}
-    detail = f"5h {five.get('used')}/{five.get('cap')}, weekly cap {(wl.get('weekly') or {}).get('cap')}"
-    return _result("commandcode", "CommandCode", "balance", round(total, 2), "credits", detail)
+        return _result("commandcode", "CommandCode", "balance", None, "credits", error="provider data unavailable")
+    total = sum(_number(credits.get(field)) or 0 for field in ("monthlyCredits", "purchasedCredits", "freeCredits"))
+    wl = _dict(d.get("windowLimits"))
+    five = _dict(wl.get("fiveHour"))
+    weekly = _dict(wl.get("weekly"))
+
+    def percent(window):
+        used, cap = _number(window.get("used")), _number(window.get("cap"))
+        return used / cap * 100 if used is not None and cap is not None and cap > 0 else None
+
+    detail = f"5h {_number(five.get('used'))}/{_number(five.get('cap'))} credits, weekly cap {_number(weekly.get('cap'))} credits"
+    return _result("commandcode", "CommandCode", "balance", round(total, 2), "credits", detail,
+                   plan=d.get("plan") or _dict(d.get("subscription")).get("plan"),
+                   renewal_at=_dict(d.get("subscription")).get("current_period_end"),
+                   next_reset_at=_reset(five), weekly_reset_at=_reset(weekly),
+                   primary_usage_percent=percent(five), weekly_usage_percent=percent(weekly),
+                   limit_reached=wl.get("limited") is True or five.get("exceeded") is True or weekly.get("exceeded") is True)
 
 
 ADAPTERS = {
@@ -333,7 +449,7 @@ def summary() -> dict:
         try:
             providers.append(ADAPTERS[pid]())
         except Exception as e:  # noqa: BLE001
-            providers.append(_result(pid, pid, "balance", None, "", error=str(e)[:200]))
+            providers.append(_result(pid, pid, "balance", None, "", error=_safe_error(e)))
     # Combined headline: sum of remaining balances (monetary-ish units),
     # plus count of providers in trouble.
     bal = sum(p["value"] for p in providers
