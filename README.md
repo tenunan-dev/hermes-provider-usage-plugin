@@ -3,6 +3,14 @@
 Statusbar chip (`Σ $x.xx`) + right pane with a per-provider breakdown, plus a
 ⌘K **Refresh provider balances** command.
 
+Open the statusbar card and use the **Providers** checkboxes to show or hide
+providers. All seven providers are visible by default. The selection applies
+immediately to card rows, usage-window counts, the statusbar headline, and the
+right pane (including combined balances). It is saved in namespaced
+`ctx.storage` as `visibleProviderIds` and survives plugin reloads and app restarts.
+Stored arrays are filtered to known IDs; malformed settings default to all.
+You can hide every provider and use the same checkboxes to show them again.
+
 ## Installed layout
 
 Plugin root is **profile-scoped** — under a named profile `HERMES_HOME` *is* the
@@ -28,6 +36,8 @@ cp desktop-plugin/plugin.js   ~/.hermes/profiles/coding/plugins/provider-balance
 ## Tests
 
 ```
+node --check desktop-plugin/plugin.js
+node --experimental-vm-modules --test desktop-plugin/plugin.test.mjs
 ~/.hermes/hermes-agent/venv/bin/python -m unittest discover -s backend -p test_metadata.py
 ~/.hermes/hermes-agent/venv/bin/python backend/test_routes.py   # FastAPI TestClient: /summary, /refresh, /{id}
 ~/.hermes/hermes-agent/venv/bin/python backend/smoke_test.py    # adapters only, redacted table
@@ -86,8 +96,8 @@ before sharing the repository; deleting it in a later commit is not sufficient.
 
 ## Known limits
 
-- The combined headline sums `kind=balance` providers in mixed units
-  (USD + CommandCode credits) — read it as a rough single number.
+- Combined headlines total visible `kind=balance` providers separately by unit
+  (USD and credits).
 - Snapshots are cached 120s server-side; the pane polls every 2 min.
 - OpenRouter appears as an error row until a key is configured.
 - OpenCode has no balance API (feature request open upstream), so it reports

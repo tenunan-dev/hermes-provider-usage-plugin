@@ -10,10 +10,79 @@ import {
   Popover, PopoverContent, PopoverTrigger,
   STATUSBAR_AREAS, PANES_AREA, PALETTE_AREA,
 } from '@hermes/plugin-sdk'
+import { useSyncExternalStore } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'provider-balance'
 const QK = ['provider-balance', 'summary']
+const VISIBLE_PROVIDERS_KEY = 'visibleProviderIds'
+// Keep the selectable IDs aligned with backend ORDER, even when data is unavailable.
+const PROVIDERS = [
+  { id: 'nous', label: 'Nous Portal' },
+  { id: 'claude', label: 'Claude' },
+  { id: 'codex', label: 'Codex' },
+  { id: 'opencode', label: 'OpenCode' },
+  { id: 'commandcode', label: 'CommandCode' },
+  { id: 'openrouter', label: 'OpenRouter' },
+  { id: 'deepseek', label: 'DeepSeek' },
+]
+const PROVIDER_IDS = PROVIDERS.map(p => p.id)
+
+function createProviderVisibility(storage) {
+  const stored = storage.get(VISIBLE_PROVIDERS_KEY, PROVIDER_IDS)
+  // Malformed settings fall back to all; an empty array deliberately hides all.
+  let visibleIds = Array.isArray(stored)
+    ? PROVIDER_IDS.filter(id => stored.includes(id))
+    : [...PROVIDER_IDS]
+  const listeners = new Set()
+  return {
+    getSnapshot: () => visibleIds,
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+    setVisible(id, visible) {
+      if (!PROVIDER_IDS.includes(id) || visibleIds.includes(id) === visible) return
+      const next = PROVIDER_IDS.filter(knownId => knownId === id ? visible : visibleIds.includes(knownId))
+      storage.set(VISIBLE_PROVIDERS_KEY, next)
+      visibleIds = next
+      listeners.forEach(listener => listener())
+    },
+  }
+}
+
+function visibleProviders(data, visibleIds) {
+  return (data?.providers ?? []).filter(p => visibleIds.includes(p.id))
+}
+
+function ProviderSettings({ visibleIds, onVisibilityChange }) {
+  return jsxs('fieldset', {
+    style: { minWidth: 0, margin: '8px 0', padding: '8px 0 0', border: 0, borderTop: '1px solid var(--ui-stroke-secondary)' },
+    children: [
+      jsx('legend', {
+        className: 'text-[0.6875rem] font-medium text-(--ui-text-secondary)',
+        style: { padding: '0 6px 0 0' },
+        children: 'Providers',
+      }),
+      jsx('div', {
+        style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(125px, 1fr))', gap: '2px 12px' },
+        children: PROVIDERS.map(p => jsxs('label', {
+          className: 'rounded text-[0.6875rem] text-(--ui-text-secondary) hover:bg-(--chrome-action-hover)',
+          style: { display: 'flex', alignItems: 'center', gap: 6, minHeight: 28, cursor: 'pointer' },
+          children: [
+            jsx('input', {
+              type: 'checkbox',
+              checked: visibleIds.includes(p.id),
+              onChange: event => onVisibilityChange(p.id, event.target.checked),
+              style: { appearance: 'auto', accentColor: 'var(--ui-accent)', width: 14, height: 14, margin: 0, flexShrink: 0 },
+            }),
+            p.label,
+          ],
+        }, p.id)),
+      }),
+    ],
+  })
+}
 
 function fmt(v, unit) {
   if (v === null || v === undefined) return '—'
@@ -194,8 +263,8 @@ function ProviderDetailRow({ p }) {
   })
 }
 
-function ProviderDetails({ data, onRefresh, refreshing, loading, error }) {
-  const providers = data?.providers ?? []
+function ProviderDetails({ data, visibleIds, onVisibilityChange, onRefresh, refreshing, loading, error }) {
+  const providers = visibleProviders(data, visibleIds)
   const usage = providers.filter(p => p.kind === 'usage')
   const failed = providers.filter(p => !p.ok).length
   return jsxs('div', {
@@ -222,11 +291,12 @@ function ProviderDetails({ data, onRefresh, refreshing, loading, error }) {
           }),
         ],
       }),
+      jsx(ProviderSettings, { visibleIds, onVisibilityChange }),
       data ? jsxs('div', {
         className: 'border-b border-(--ui-stroke-secondary) py-2.5',
         children: [
           jsx('div', { className: 'text-muted-foreground', children: 'Combined balance' }),
-          jsx('div', { className: 'font-medium tabular-nums text-foreground', children: balanceSummary(providers) }),
+          jsx('div', { className: 'font-medium tabular-nums text-foreground', children: visibleIds.length ? balanceSummary(providers) : 'No providers selected' }),
           jsx('div', {
             className: 'mt-0.5 text-[0.6875rem] text-muted-foreground',
             children: `Usage windows: ${usage.filter(p => usagePercent(p) !== null).length} of ${usage.length} reporting${failed ? ` · ${failed} provider${failed === 1 ? '' : 's'} unavailable` : ''}`,
@@ -243,7 +313,7 @@ function ProviderDetails({ data, onRefresh, refreshing, loading, error }) {
         : !error ? jsx('div', {
             role: 'status',
             className: 'py-4 text-[0.75rem] text-(--ui-text-secondary)',
-            children: loading ? 'Loading provider data…' : 'No provider data available.',
+            children: !visibleIds.length ? 'All providers are hidden. Select a provider above to show it.' : loading ? 'Loading provider data…' : 'No provider data available.',
           }) : null,
       jsx('div', {
         className: 'mt-2 border-t border-(--ui-stroke-secondary) pt-2 text-[0.625rem] text-(--ui-text-quaternary)',
@@ -253,10 +323,11 @@ function ProviderDetails({ data, onRefresh, refreshing, loading, error }) {
   })
 }
 
-function Chip({ load }) {
+function Chip({ load, visibility }) {
+  const visibleIds = useSyncExternalStore(visibility.subscribe, visibility.getSnapshot)
   const q = useSummary(load)
   const data = q.data
-  const label = data ? `Σ ${balanceSummary(data.providers ?? [])}` : q.isError ? 'Σ Unavailable' : 'Σ …'
+  const label = !visibleIds.length ? 'Σ No providers' : data ? `Σ ${balanceSummary(visibleProviders(data, visibleIds))}` : q.isError ? 'Σ Unavailable' : 'Σ …'
   const refresh = useMutation({
     mutationFn: () => load('/refresh', { method: 'POST' }),
     onSuccess: result => queryClient.setQueryData(QK, result),
@@ -293,6 +364,8 @@ function Chip({ load }) {
         },
         children: jsx(ProviderDetails, {
           data,
+          visibleIds,
+          onVisibilityChange: visibility.setVisible,
           onRefresh: () => { haptic('tap'); refresh.mutate() },
           refreshing: q.isFetching || refresh.isPending,
           loading: q.isLoading,
@@ -329,7 +402,8 @@ function ProviderRow({ p }) {
   })
 }
 
-function Pane({ load }) {
+function Pane({ load, visibility }) {
+  const visibleIds = useSyncExternalStore(visibility.subscribe, visibility.getSnapshot)
   const q = useSummary(load)
   const qc = useQueryClient()
   if (q.isLoading) {
@@ -344,7 +418,7 @@ function Pane({ load }) {
       children: 'Could not load provider data. Try refreshing from the command palette.',
     })
   }
-  const providers = q.data?.providers ?? []
+  const providers = visibleProviders(q.data, visibleIds)
   return jsx('div', {
     className: 'flex h-full flex-col gap-1 overflow-auto p-3 text-sm',
     children: jsxs('div', {
@@ -369,6 +443,11 @@ function Pane({ load }) {
           ],
         }),
         ...providers.map(p => jsx(ProviderRow, { p }, p.id)),
+        !visibleIds.length ? jsx('div', {
+          role: 'status',
+          className: 'py-2.5 text-[0.75rem] text-(--ui-text-secondary)',
+          children: 'All providers are hidden. Open the statusbar provider card to show them.',
+        }) : null,
         jsxs('div', {
           className: 'mt-2 flex justify-between border-t border-(--ui-stroke-secondary) pt-2',
           children: [
@@ -378,7 +457,7 @@ function Pane({ load }) {
             }),
             jsx('span', {
               className: 'text-[0.75rem] tabular-nums',
-              children: balanceSummary(providers),
+              children: visibleIds.length ? balanceSummary(providers) : 'No providers selected',
             }),
           ],
         }),
@@ -393,20 +472,22 @@ export default {
   defaultEnabled: true,
   register(ctx) {
     const load = (path, opts) => ctx.rest(path, opts)
+    // Registration scopes shared state to this plugin instance; storage survives reloads.
+    const visibility = createProviderVisibility(ctx.storage)
 
     ctx.register({
       id: 'pane',
       area: PANES_AREA,
       title: 'provider balance',
       data: { placement: 'right', width: '237px' },
-      render: () => jsx(Pane, { load }),
+      render: () => jsx(Pane, { load, visibility }),
     })
 
     ctx.register({
       id: 'chip',
       area: STATUSBAR_AREAS.right,
       order: 130,
-      render: () => jsx(Chip, { load }),
+      render: () => jsx(Chip, { load, visibility }),
     })
 
     ctx.register({
