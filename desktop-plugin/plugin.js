@@ -6,7 +6,7 @@
  */
 import {
   cn, haptic, host, queryClient,
-  useQuery, useQueryClient,
+  useQuery, useQueryClient, useMutation,
   Popover, PopoverContent, PopoverTrigger,
   STATUSBAR_AREAS, PANES_AREA, PALETTE_AREA,
 } from '@hermes/plugin-sdk'
@@ -31,16 +31,39 @@ function useSummary(load) {
 }
 
 function displayValue(p) {
-  if (!p.ok || p.value === null || p.value === undefined) return 'Unavailable'
-  if (p.unit === '%') return `${Math.round(p.value)}%`
+  if (!p.ok || !Number.isFinite(p.value)) return 'Unavailable'
+  if (p.unit === '%') return `${Math.round(p.value)}% used`
   if (p.unit === 'credits') return `${Number(p.value).toFixed(2)} credits`
   if (p.unit === 'USD') return `$${Number(p.value).toFixed(2)} USD`
   return `${p.value} ${p.unit || ''}`.trim()
 }
 
 function usagePercent(p) {
-  if (!p.ok || p.unit !== '%' || typeof p.value !== 'number') return null
+  if (!p.ok || p.unit !== '%' || !Number.isFinite(p.value)) return null
   return Math.max(0, Math.min(100, p.value))
+}
+
+// Provider failures can contain raw API responses. Only render safe, local copy.
+function providerError(error) {
+  const message = String(error || '')
+  if (/expired/i.test(message)) return 'Session expired. Sign in to the provider again, then refresh.'
+  if (/no .*key|no .*token|no .*auth\.json|401|403/i.test(message)) {
+    return 'Authentication unavailable. Check the provider sign-in or API key, then refresh.'
+  }
+  if (/429|rate.limit/i.test(message)) return 'Rate limit reached. Wait a moment, then refresh.'
+  if (/timeout|timed out/i.test(message)) return 'Provider timed out. Try refreshing.'
+  return 'Could not load this provider. Try refreshing.'
+}
+
+function balanceSummary(providers) {
+  // The backend combined_balance mixes currencies and credits; keep units separate.
+  const totals = new Map()
+  for (const p of providers) {
+    if (p.ok && p.kind === 'balance' && p.unit && Number.isFinite(p.value)) {
+      totals.set(p.unit, (totals.get(p.unit) || 0) + p.value)
+    }
+  }
+  return [...totals].map(([unit, value]) => displayValue({ ok: true, unit, value })).join(' + ') || 'Unavailable'
 }
 
 function ProviderDetailRow({ p }) {
@@ -52,7 +75,8 @@ function ProviderDetailRow({ p }) {
         className: 'flex items-baseline justify-between gap-3',
         children: [
           jsx('span', {
-            className: 'truncate text-[0.75rem] font-medium text-(--ui-text-secondary)',
+            className: 'min-w-0 text-[0.75rem] font-medium text-(--ui-text-secondary)',
+            style: { overflowWrap: 'anywhere' },
             children: p.label,
           }),
           jsx('span', {
@@ -66,49 +90,83 @@ function ProviderDetailRow({ p }) {
       }),
       percent !== null
         ? jsx('div', {
-            className: 'h-1.5 overflow-hidden rounded-full bg-(--ui-bg-quaternary)',
+            role: 'progressbar',
+            'aria-label': `${p.label} usage`,
+            'aria-valuemin': 0,
+            'aria-valuemax': 100,
+            'aria-valuenow': percent,
+            'aria-valuetext': displayValue(p),
+            style: { height: 6, overflow: 'hidden', borderRadius: 999, background: 'var(--ui-stroke-tertiary)' },
             children: jsx('div', {
-              className: 'h-full rounded-full bg-(--ui-accent) transition-[width]',
-              style: { width: `${percent}%` },
+              style: { height: '100%', borderRadius: 'inherit', background: 'var(--ui-accent)', width: `${percent}%` },
             }),
           })
         : null,
       jsx('div', {
-        className: 'text-[0.625rem] leading-snug text-(--ui-text-quaternary)',
-        children: p.error ? String(p.error) : (p.detail || `${p.kind} · ${p.unit || 'unit unavailable'}`),
+        className: 'text-[0.6875rem] leading-snug text-(--ui-text-secondary)',
+        style: { overflowWrap: 'anywhere' },
+        children: !p.ok || p.error
+          ? `Error: ${providerError(p.error)}`
+          : (p.detail || `${p.kind === 'usage' ? 'Usage' : 'Remaining balance'} · ${p.unit || 'unit unavailable'}`),
       }),
     ],
   })
 }
 
-function ProviderDetails({ data, onRefresh, refreshing }) {
+function ProviderDetails({ data, onRefresh, refreshing, loading, error }) {
   const providers = data?.providers ?? []
+  const usage = providers.filter(p => p.kind === 'usage')
+  const failed = providers.filter(p => !p.ok).length
   return jsxs('div', {
-    className: 'w-[370px] max-w-[calc(100vw-24px)] rounded-lg border border-(--ui-stroke-secondary) bg-(--ui-bg-elevated) p-4 shadow-xl',
+    className: 'p-3 text-[0.75rem]',
+    style: { maxHeight: 'min(560px, var(--radix-popover-content-available-height, 70vh))', overflowY: 'auto' },
+    'aria-busy': refreshing,
     children: [
       jsxs('div', {
         className: 'mb-2 flex items-start justify-between gap-4',
         children: [
           jsxs('div', {
             children: [
-              jsx('div', { className: 'text-[0.9rem] font-medium text-(--ui-accent)', children: 'Provider Usage' }),
-              jsx('div', { className: 'mt-0.5 text-[0.625rem] text-(--ui-text-quaternary)', children: 'Balances and rate-limit windows' }),
+              jsx('h2', { className: 'text-[0.75rem] font-medium text-foreground', style: { margin: 0 }, children: 'Provider Usage' }),
+              jsx('div', { className: 'mt-0.5 text-[0.6875rem] text-muted-foreground', children: 'Balances and rate-limit windows' }),
             ],
           }),
           jsx('button', {
             type: 'button',
             className: 'shrink-0 rounded px-1.5 py-0.5 text-[0.625rem] text-(--ui-text-tertiary) transition-colors hover:bg-(--chrome-action-hover) hover:text-foreground',
             onClick: onRefresh,
-            children: refreshing ? 'refreshing…' : 'refresh',
+            disabled: refreshing,
+            style: { minHeight: 28, opacity: refreshing ? 0.6 : 1 },
+            children: refreshing ? 'Refreshing…' : 'Refresh',
           }),
         ],
       }),
+      data ? jsxs('div', {
+        className: 'border-b border-(--ui-stroke-secondary) py-2.5',
+        children: [
+          jsx('div', { className: 'text-muted-foreground', children: 'Combined balance' }),
+          jsx('div', { className: 'font-medium tabular-nums text-foreground', children: balanceSummary(providers) }),
+          jsx('div', {
+            className: 'mt-0.5 text-[0.6875rem] text-muted-foreground',
+            children: `Usage windows: ${usage.filter(p => usagePercent(p) !== null).length} of ${usage.length} reporting${failed ? ` · ${failed} provider${failed === 1 ? '' : 's'} unavailable` : ''}`,
+          }),
+        ],
+      }) : null,
+      error ? jsx('div', {
+        role: 'alert',
+        className: 'py-2.5 text-[0.75rem] text-foreground',
+        children: `${error}${data ? ' Showing the last available data.' : ''}`,
+      }) : null,
       providers.length
         ? providers.map(p => jsx(ProviderDetailRow, { p }, p.id))
-        : jsx('div', { className: 'py-4 text-[0.75rem] text-(--ui-text-tertiary)', children: 'Loading provider data…' }),
+        : !error ? jsx('div', {
+            role: 'status',
+            className: 'py-4 text-[0.75rem] text-(--ui-text-secondary)',
+            children: loading ? 'Loading provider data…' : 'No provider data available.',
+          }) : null,
       jsx('div', {
         className: 'mt-2 border-t border-(--ui-stroke-secondary) pt-2 text-[0.625rem] text-(--ui-text-quaternary)',
-        children: 'Click outside to close · data refreshes every 2 minutes',
+        children: 'Refreshes every 2 minutes · Esc or click outside to close',
       }),
     ],
   })
@@ -117,15 +175,12 @@ function ProviderDetails({ data, onRefresh, refreshing }) {
 function Chip({ load }) {
   const q = useSummary(load)
   const data = q.data
-  const total = data?.combined_balance
-  const label = total !== undefined && total !== null ? `Σ $${Number(total).toFixed(2)}` : 'Σ …'
-  const refresh = () => {
-    haptic('tap')
-    load('/refresh', { method: 'POST' })
-      .then(() => queryClient.invalidateQueries({ queryKey: QK }))
-      .catch(() => {})
-  }
-  return jsx(Popover, {
+  const label = data ? `Σ ${balanceSummary(data.providers ?? [])}` : q.isError ? 'Σ Unavailable' : 'Σ …'
+  const refresh = useMutation({
+    mutationFn: () => load('/refresh', { method: 'POST' }),
+    onSuccess: result => queryClient.setQueryData(QK, result),
+  })
+  return jsxs(Popover, {
     children: [
       jsx(PopoverTrigger, {
         asChild: true,
@@ -135,7 +190,7 @@ function Chip({ load }) {
             'text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground'
           ),
           type: 'button',
-          title: 'Open provider usage details',
+          'aria-label': `Open provider usage details: ${label}`,
           children: label,
         }),
       }),
@@ -143,8 +198,25 @@ function Chip({ load }) {
         align: 'end',
         side: 'top',
         sideOffset: 8,
-        className: 'w-auto border-0 bg-transparent p-0 shadow-none',
-        children: jsx(ProviderDetails, { data, onRefresh: refresh, refreshing: q.isFetching }),
+        'aria-label': 'Provider Usage',
+        className: 'p-0',
+        // Runtime plugins are not scanned by Tailwind; keep new geometry inline.
+        style: {
+          width: 360,
+          maxWidth: 'calc(100vw - 24px)',
+          '--popover-surface': 'var(--ui-bg-elevated)',
+          background: 'var(--ui-bg-elevated)',
+          border: '1px solid var(--ui-stroke-secondary)',
+          borderRadius: 8,
+          boxShadow: '0 8px 28px rgb(0 0 0 / 0.3)',
+        },
+        children: jsx(ProviderDetails, {
+          data,
+          onRefresh: () => { haptic('tap'); refresh.mutate() },
+          refreshing: q.isFetching || refresh.isPending,
+          loading: q.isLoading,
+          error: refresh.isError ? 'Refresh failed. Try again.' : q.isError ? 'Could not load provider data. Try refreshing.' : null,
+        }),
       }),
     ],
   })
@@ -161,7 +233,7 @@ function ProviderRow({ p }) {
           jsx('div', { className: 'text-[0.75rem] font-medium', children: p.label }),
           jsx('div', {
             className: 'truncate text-[0.625rem] text-(--ui-text-quaternary)',
-            children: p.error ? String(p.error).slice(0, 80) : (p.detail || p.kind),
+            children: !p.ok || p.error ? providerError(p.error) : (p.detail || p.kind),
           }),
         ],
       }),
@@ -188,7 +260,7 @@ function Pane({ load }) {
   if (q.isError) {
     return jsx('div', {
       className: 'p-3 text-[0.75rem]',
-      children: `Error: ${String(q.error).slice(0, 120)}`,
+      children: 'Could not load provider data. Try refreshing from the command palette.',
     })
   }
   const providers = q.data?.providers ?? []
@@ -209,7 +281,7 @@ function Pane({ load }) {
               onClick: () => {
                 load('/refresh', { method: 'POST' })
                   .then(() => qc.invalidateQueries({ queryKey: QK }))
-                  .catch(() => {})
+                  .catch(() => host.notify({ kind: 'error', message: 'Refresh failed. Try again.' }))
               },
               children: 'refresh',
             }),
@@ -225,7 +297,7 @@ function Pane({ load }) {
             }),
             jsx('span', {
               className: 'text-[0.75rem] tabular-nums',
-              children: fmt(q.data?.combined_balance, 'USD'),
+              children: balanceSummary(providers),
             }),
           ],
         }),
@@ -269,7 +341,7 @@ export default {
               queryClient.invalidateQueries({ queryKey: QK })
               host.notify({ kind: 'info', message: 'Provider balances refreshed' })
             })
-            .catch(e => host.notify({ kind: 'error', message: `Refresh failed: ${String(e).slice(0, 100)}` }))
+            .catch(() => host.notify({ kind: 'error', message: 'Refresh failed. Try again.' }))
         },
       },
     })
