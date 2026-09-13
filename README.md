@@ -1,4 +1,4 @@
-# Provider Balance — Hermes desktop status bar
+# Hermes Provider Usage Plugin — Hermes desktop plugin
 
 Statusbar chip (`Σ $x.xx`) + right pane with a per-provider breakdown, plus a
 ⌘K **Refresh provider balances** command.
@@ -82,7 +82,7 @@ before sharing the repository; deleting it in a later commit is not sufficient.
    app will show the pane but `ctx.rest` errors until the restart. The JS half
    alone can be picked up with ⌘K → **Reload desktop plugins**.
 3. ✅ `defaultEnabled: true` is set on the plugin, so it registers on load; if
-   it still shows off, enable **Provider Balance** in Settings → Plugins.
+   it still shows off, enable **Hermes Provider Usage Plugin** in Settings → Plugins.
 
 ## Known limits
 

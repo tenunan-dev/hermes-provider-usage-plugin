@@ -389,7 +389,7 @@ function Pane({ load }) {
 
 export default {
   id: ID, // must match the folder name
-  name: 'Provider Balance',
+  name: 'Hermes Provider Usage Plugin',
   defaultEnabled: true,
   register(ctx) {
     const load = (path, opts) => ctx.rest(path, opts)
