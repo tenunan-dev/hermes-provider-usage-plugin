@@ -35,6 +35,10 @@ router = APIRouter()
 
 CACHE_TTL = 120  # seconds
 PAYG_PROBE_CACHE_TTL = 15 * 60  # keep the billable Z.ai funding check infrequent
+# Z.ai states plan-absence itself (the quota route answers "no coding plan" for a
+# pay-as-you-go account), so the adapter can publish it as a fact. Providers whose
+# payload carries no plan field at all stay silent rather than claiming this.
+ZAI_NO_PLAN = "No coding plan (PAYG only)"
 _cache: dict[str, tuple[float, Any]] = {}
 
 
@@ -351,7 +355,8 @@ def zai() -> dict:
         messages = (payload.get("msg"), payload.get("message"), error.get("message"))
         if 1113 in codes or any(isinstance(message, str) and "insufficient balance" in message.lower()
                                 for message in messages):
-            return _result("zai", "Z.ai / GLM", "balance", 0.0, "USD", "PAYG balance empty")
+            return _result("zai", "Z.ai / GLM", "balance", 0.0, "USD", "PAYG balance empty",
+                           plan=ZAI_NO_PLAN)
         if funded.get("error"):
             return _result("zai", "Z.ai / GLM", "balance", None, "USD",
                            error=_safe_reason(funded.get("error")))
@@ -361,7 +366,7 @@ def zai() -> dict:
             return _result("zai", "Z.ai / GLM", "balance", None, "USD",
                            error="provider data unavailable")
         return _result("zai", "Z.ai / GLM", "balance", None, "USD",
-                       "Funded (PAYG) - balance not exposed by API")
+                       "Funded (PAYG) - balance not exposed by API", plan=ZAI_NO_PLAN)
 
     data = _dict(quota.get("data"))
     limits = data.get("limits")

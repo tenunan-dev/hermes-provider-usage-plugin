@@ -205,7 +205,7 @@ class MetadataTests(unittest.TestCase):
             pb._cache.clear()
             result = pb.ADAPTERS["zai"]()
         self.assertTrue(result["ok"])
-        self.assertIsNone(result["plan"])
+        self.assertEqual(result["plan"], pb.ZAI_NO_PLAN)
         self.assertIsNone(result["value"])
         self.assertIn("PAYG", result["detail"])
 
@@ -216,6 +216,7 @@ class MetadataTests(unittest.TestCase):
             result = pb.ADAPTERS["zai"]()
         self.assertTrue(result["ok"])
         self.assertEqual(result["value"], 0.0)
+        self.assertEqual(result["plan"], pb.ZAI_NO_PLAN)
         self.assertIn("balance empty", result["detail"])
 
         for reply in ({}, {"code": 1301, "success": False}):
@@ -225,6 +226,8 @@ class MetadataTests(unittest.TestCase):
                 result = pb.ADAPTERS["zai"]()
             self.assertFalse(result["ok"])
             self.assertIsNone(result["value"])
+            # Unreadable account: no plan claim either way.
+            self.assertIsNone(result["plan"])
             self.assertEqual(result["error"], "provider data unavailable")
 
         with patch.object(pb, "_get", return_value=no_plan), \
@@ -233,6 +236,7 @@ class MetadataTests(unittest.TestCase):
             result = pb.ADAPTERS["zai"]()
         self.assertTrue(result["ok"])
         self.assertIn("Funded (PAYG)", result["detail"])
+        self.assertEqual(result["plan"], pb.ZAI_NO_PLAN)
 
     def test_refresh_preserves_the_payg_probe_cache(self):
         no_plan = {"code": 500, "success": False, "msg": "当前用户不存在coding plan"}

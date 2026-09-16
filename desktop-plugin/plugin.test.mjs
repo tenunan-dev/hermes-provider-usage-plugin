@@ -239,6 +239,19 @@ test('only successfully read providers receive the no-plan fallback', async () =
   healthy.unmount()
 })
 
+test('a provider that states plan-absence itself renders that Plan row', async () => {
+  // Z.ai reports "no coding plan" on its own quota route for a PAYG account, so the
+  // adapter publishes it as a fact (ZAI_NO_PLAN). The card must show it, not hide it:
+  // planless-by-payload providers stay silent, planless-by-statement ones speak.
+  const app = await mount(new Map(), { data: { providers: [
+    { id: 'zai', label: 'Z.ai / GLM', ok: true, kind: 'balance', unit: 'USD', value: null,
+      plan: 'No coding plan (PAYG only)', detail: 'Funded (PAYG) - balance not exposed by API' },
+  ] } })
+  const rows = metadataRows(app.render('chip'))
+  assert.deepEqual(rows, [{ Plan: 'No coding plan (PAYG only)' }])
+  app.unmount()
+})
+
 test('an empty balance outranks a healthy usage window', async () => {
   // CommandCode is the only provider reporting both a balance and usage windows,
   // so a zero balance must not be masked by its (healthy) window percentages.
