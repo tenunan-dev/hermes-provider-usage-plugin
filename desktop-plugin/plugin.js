@@ -25,6 +25,7 @@ const PROVIDERS = [
   { id: 'commandcode', label: 'CommandCode' },
   { id: 'openrouter', label: 'OpenRouter' },
   { id: 'deepseek', label: 'DeepSeek' },
+  { id: 'zai', label: 'Z.ai / GLM' },
 ]
 const PROVIDER_IDS = PROVIDERS.map(p => p.id)
 
@@ -88,7 +89,12 @@ function fmt(v, unit) {
   if (v === null || v === undefined) return '—'
   if (unit === '%') return `${Math.round(v)}%`
   if (unit === 'credits') return `${Number(v).toFixed(2)}cr`
-  return `$${Number(v).toFixed(2)}`
+  return formatMoney(v)
+}
+
+function formatMoney(v) {
+  const amount = Number(v)
+  return amount < 0 ? `-$${Math.abs(amount).toFixed(2)}` : `$${amount.toFixed(2)}`
 }
 
 function useSummary(load) {
@@ -103,10 +109,11 @@ function displayValue(p) {
   if (!p.ok || p.error) return `Unavailable${p.unit ? ` · ${p.unit}` : ''}`
   // The provider answered but publishes no headline number: an unbounded account has a
   // name, a missing window does not (the bars under the row carry those percentages).
-  if (!Number.isFinite(p.value)) return p.unlimited ? 'Unlimited' : '—'
+  if (!Number.isFinite(p.value)) return p.unlimited ? 'Unlimited'
+    : p.kind === 'balance' && typeof p.detail === 'string' && p.detail.trim() ? p.detail : '—'
   if (p.unit === '%') return `${Math.round(p.value)}% used`
   if (p.unit === 'credits') return `${Number(p.value).toFixed(2)} credits`
-  if (p.unit === 'USD') return `$${Number(p.value).toFixed(2)} USD`
+  if (p.unit === 'USD') return `${formatMoney(p.value)} USD`
   return `${p.value} ${p.unit || ''}`.trim()
 }
 
@@ -141,11 +148,13 @@ function emptiedBalanceStatus(p) {
 function providerStatus(p) {
   if (!p.ok || p.error) return { color: 'var(--ui-danger, var(--dt-destructive))', label: 'Unavailable' }
   if (p.limit_reached) return { color: 'var(--ui-danger, var(--dt-destructive))', label: 'Rate limit reached' }
-  // An unbounded account is healthy, not "usage unavailable".
-  if (p.unlimited) return { color: 'var(--ui-success)', label: 'No limit set' }
   // Checked before the windows: a window-limited provider (CommandCode) with an
-  // empty balance would otherwise render a healthy-looking "Low usage".
+  // empty balance — including an OpenRouter key without a spend ceiling — would
+  // otherwise render a healthy-looking "Low usage" or "No limit set".
   if (p.kind === 'balance' && Number.isFinite(p.value) && p.value <= 0) return emptiedBalanceStatus(p)
+  // An unbounded key with money in its wallet (or no wallet figure) is healthy, not
+  // "usage unavailable".
+  if (p.unlimited) return { color: 'var(--ui-success)', label: 'No limit set' }
   const windows = [usagePercent(p), p.weekly_usage_percent, p.monthly_usage_percent].filter(Number.isFinite)
   if (windows.length) {
     const highest = Math.max(...windows)
@@ -183,7 +192,7 @@ function ProviderMetadata({ p }) {
     // A subscription period end is both the monthly window reset and the renewal;
     // show it once, under the label that carries more meaning to the reader.
     ['Monthly reset', sameInstant(p.monthly_reset_at, p.renewal_at) ? null : monthlyReset],
-    ['Plan', typeof p.plan === 'string' ? p.plan.trim() : null],
+    ['Plan', p.ok && !p.error ? (typeof p.plan === 'string' && p.plan.trim() ? p.plan.trim() : 'No plan') : null],
     ['Renews', renews],
   ].filter(([, value]) => value)
   if (!entries.length) return null
@@ -263,7 +272,7 @@ function balanceSummary(providers) {
   const parts = [...totals].map(([unit, value]) => displayValue({ ok: true, unit, value }))
   // An unbounded provider adds no number, but it is part of the picture — say so rather
   // than letting the total read as the whole balance.
-  if (providers.some(p => p.kind === 'balance' && p.unlimited)) parts.push('Unlimited')
+  if (providers.some(p => p.kind === 'balance' && p.unlimited && !Number.isFinite(p.value))) parts.push('Unlimited')
   return parts.join(' + ')
 }
 
@@ -271,6 +280,7 @@ function ProviderDetailRow({ p }) {
   const percent = usagePercent(p)
   const status = providerStatus(p)
   const failed = !p.ok || p.error
+  const value = displayValue(p)
   const showDetail = p.primary_usage_percent === undefined
     || (p.kind === 'balance' && !p.plan && !p.renewal_at)
     || (p.id === 'opencode' && /monthly/.test(p.detail || ''))
@@ -296,7 +306,7 @@ function ProviderDetailRow({ p }) {
           jsx('span', {
             className: 'text-[0.75rem] font-medium tabular-nums',
             style: { color: status.color },
-            children: displayValue(p),
+            children: value,
           }),
         ],
       }),
@@ -311,7 +321,7 @@ function ProviderDetailRow({ p }) {
         style: { display: 'flex', flexDirection: 'column', gap: 4 },
         children: [
           // Keep legacy details and balance/cap information without repeating metadata.
-          p.detail && showDetail ? jsx('div', {
+          p.detail && showDetail && p.detail !== value ? jsx('div', {
             className: 'text-[0.6875rem] leading-snug text-(--ui-text-secondary)',
             style: { overflowWrap: 'anywhere' },
             children: p.detail,

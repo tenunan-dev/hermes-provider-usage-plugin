@@ -115,12 +115,136 @@ class MetadataTests(unittest.TestCase):
         self.assertIsNone(result["next_reset_at"])
         for provider, payload in (
             ("deepseek", {"balance_infos": [{"total_balance": "42", "currency": "USD"}]}),
-            ("openrouter", {"data": {"limit": 50, "usage": 8}}),
         ):
             result = self.adapter(provider, payload)
             self.assertEqual(result["value"], 42)
             self.assertTrue(all(result[field] is None for field in FIELDS))
             self.assertTrue(all(result[field] is None for field in PERCENT_FIELDS))
+
+    def test_openrouter_credits_are_the_remaining_wallet_balance(self):
+        credits = {"data": {"total_credits": 10, "total_usage": 10.17}}
+        key = {"data": {"usage": 10.17, "limit": None, "usage_daily": 0,
+                         "usage_weekly": 0, "usage_monthly": 0}}
+        with patch.object(pb, "_cached", return_value={
+            "credits": {"ok": True, "data": credits}, "key": {"ok": True, "data": key},
+        }):
+            result = pb.openrouter()
+        self.assertTrue(result["ok"])
+        self.assertAlmostEqual(result["value"], -0.17)
+        self.assertIn("used $10.17", result["detail"])
+        self.assertIn("key 24h $0.00 · 7d $0.00 · 30d $0.00", result["detail"])
+
+        topped_up = {"data": {"total_credits": 25, "total_usage": 10.17}}
+        with patch.object(pb, "_cached", return_value={
+            "credits": {"ok": True, "data": topped_up}, "key": {"ok": True, "data": key},
+        }):
+            result = pb.openrouter()
+        self.assertTrue(result["ok"])
+        self.assertAlmostEqual(result["value"], 14.83)
+
+    def test_openrouter_keeps_key_spend_when_credits_are_unavailable(self):
+        key = {"data": {"usage": 10.17, "limit": 20}}
+        with patch.object(pb, "_get", side_effect=[Urlerror("offline"), key]) as get:
+            result = pb.openrouter()
+        self.assertEqual(get.call_count, 2)
+        self.assertTrue(result["ok"])
+        self.assertIsNone(result["value"])
+        self.assertIn("credit unavailable - key spend $10.17", result["detail"])
+
+    def test_openrouter_credit_failure_cannot_claim_an_unlimited_wallet(self):
+        key = {"data": {"usage": 10.17, "limit": None}}
+        with patch.object(pb, "_get", side_effect=[urllib.error.HTTPError(
+                "https://openrouter.ai/api/v1/credits", 403, "Forbidden", {}, None), key]):
+            result = pb.openrouter()
+        self.assertTrue(result["ok"])
+        self.assertIsNone(result["value"])
+        self.assertFalse(result["unlimited"])
+        self.assertIn("credit unavailable", result["detail"])
+
+    def test_openrouter_key_limit_can_block_a_funded_wallet(self):
+        credits = {"data": {"total_credits": 100, "total_usage": 10}}
+        key = {"data": {"usage": 5, "limit": 5, "limit_remaining": 0}}
+        with patch.object(pb, "_cached", return_value={
+            "credits": {"ok": True, "data": credits}, "key": {"ok": True, "data": key},
+        }):
+            result = pb.openrouter()
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["value"], 90)
+        self.assertTrue(result["limit_reached"])
+        self.assertIn("key limit $5.00, $0.00 left", result["detail"])
+
+    def test_zai_coding_plan_and_payg_states(self):
+        plan = {"code": 200, "success": True, "data": {"limits": [
+            {"type": "TOKENS_LIMIT", "unit": 3, "percentage": 12,
+             "nextResetTime": EPOCH * 1000},
+            {"type": "TOKENS_LIMIT", "unit": 6, "percentage": 95,
+             "nextResetTime": EPOCH * 1000},
+        ]}}
+        with patch.object(pb, "_get", return_value=plan), patch.object(pb, "_post") as post:
+            result = pb.ADAPTERS["zai"]()
+        post.assert_not_called()
+        self.assertEqual(result["plan"], "GLM Coding Plan")
+        self.assertEqual(result["primary_usage_percent"], 12)
+        self.assertEqual(result["weekly_usage_percent"], 95)
+        self.assertEqual(result["next_reset_at"], DATE)
+        self.assertEqual(result["weekly_reset_at"], DATE)
+
+        no_plan = {"code": 500, "success": False, "msg": "当前用户不存在coding plan"}
+        with patch.object(pb, "_get", return_value=no_plan), \
+             patch.object(pb, "_post", return_value={"id": "safe-fixture"}):
+            pb._cache.clear()
+            result = pb.ADAPTERS["zai"]()
+        self.assertTrue(result["ok"])
+        self.assertIsNone(result["plan"])
+        self.assertIsNone(result["value"])
+        self.assertIn("PAYG", result["detail"])
+
+        with patch.object(pb, "_get", return_value=no_plan), \
+             patch.object(pb, "_post", return_value={"error": {"code": 1113,
+                                                                "message": "insufficient balance"}}):
+            pb._cache.clear()
+            result = pb.ADAPTERS["zai"]()
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["value"], 0.0)
+        self.assertIn("balance empty", result["detail"])
+
+        for reply in ({}, {"code": 1301, "success": False}):
+            with self.subTest(reply=reply), patch.object(pb, "_get", return_value=no_plan), \
+                 patch.object(pb, "_post", return_value=reply):
+                pb._cache.clear()
+                result = pb.ADAPTERS["zai"]()
+            self.assertFalse(result["ok"])
+            self.assertIsNone(result["value"])
+            self.assertEqual(result["error"], "provider data unavailable")
+
+        with patch.object(pb, "_get", return_value=no_plan), \
+             patch.object(pb, "_post", return_value={"choices": [{"message": {"content": "hi"}}]}):
+            pb._cache.clear()
+            result = pb.ADAPTERS["zai"]()
+        self.assertTrue(result["ok"])
+        self.assertIn("Funded (PAYG)", result["detail"])
+
+    def test_refresh_preserves_the_payg_probe_cache(self):
+        no_plan = {"code": 500, "success": False, "msg": "当前用户不存在coding plan"}
+        calls = 0
+
+        def post(*_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            return {"choices": [{"message": {"content": "hi"}}]}
+
+        # Limit the summary to Z.ai so this verifies the refresh path without
+        # exercising unrelated adapters.
+        with patch.object(pb, "ORDER", ["zai"]), \
+             patch.object(pb, "_get", return_value=no_plan), \
+             patch.object(pb, "_post", side_effect=post):
+            pb.summary()
+            self.assertEqual(calls, 1)
+            probe = pb._cache["zai:probe"]
+            for _ in range(2):
+                pb.refresh()
+                self.assertEqual(calls, 1)
+                self.assertEqual(pb._cache["zai:probe"], probe)
 
     def test_monthly_cycle_sources(self):
         """Monthly gauges come from what each provider publishes — never invented."""

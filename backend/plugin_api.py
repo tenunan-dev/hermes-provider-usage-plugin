@@ -34,6 +34,7 @@ from fastapi import APIRouter
 router = APIRouter()
 
 CACHE_TTL = 120  # seconds
+PAYG_PROBE_CACHE_TTL = 15 * 60  # keep the billable Z.ai funding check infrequent
 _cache: dict[str, tuple[float, Any]] = {}
 
 
@@ -249,10 +250,18 @@ def _get(url: str, headers: dict[str, str], timeout: float = 10.0) -> dict[str, 
         return json.loads(resp.read().decode())
 
 
-def _cached(key: str, fn):
+def _post(url: str, headers: dict[str, str], body: dict, timeout: float = 10.0) -> dict[str, Any]:
+    req = urllib.request.Request(
+        url, data=json.dumps(body).encode(), method="POST",
+        headers={"User-Agent": "hermes-balance/1.0", "Content-Type": "application/json", **headers})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode())
+
+
+def _cached(key: str, fn, ttl: float = CACHE_TTL):
     now = time.time()
     hit = _cache.get(key)
-    if hit and now - hit[0] < CACHE_TTL:
+    if hit and now - hit[0] < ttl:
         return hit[1]
     try:
         val = fn()
@@ -300,24 +309,140 @@ def deepseek() -> dict:
                    f"avail {_text(bal.get('granted_balance'))}, pending {_text(bal.get('topped_up_balance'))}")
 
 
+def zai() -> dict:
+    key = _key("GLM_API_KEY", "ZAI_API_KEY", "ZHIPU_API_KEY")
+    if not key:
+        return _result("zai", "Z.ai / GLM", "balance", None, "USD", error="no API key")
+    headers = {"Authorization": f"Bearer {key}"}
+    quota = _cached("zai:quota", lambda: _get(
+        "https://api.z.ai/api/monitor/usage/quota/limit", headers))
+    if not isinstance(quota, dict):
+        return _result("zai", "Z.ai / GLM", "balance", None, "USD", error="provider data unavailable")
+    if quota.get("ok") is False:
+        return _result("zai", "Z.ai / GLM", "balance", None, "USD", error=_unavailable(quota))
+
+    # Z.ai encodes an absent Coding Plan as code 500 in an otherwise successful HTTP
+    # response. This is a normal PAYG account state, so inspect the API envelope.
+    no_plan = (_number(quota.get("code")) == 500 and quota.get("success") is False
+               and "coding plan" in str(quota.get("msg") or "").lower())
+    if no_plan:
+        def probe():
+            try:
+                return _post("https://api.z.ai/api/paas/v4/chat/completions", headers, {
+                    "model": "glm-5.3-flash", "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 1})
+            except urllib.error.HTTPError as error:
+                # A depleted PAYG wallet is returned as an HTTP error. Read it only to
+                # classify the documented code; no response text is ever published.
+                try:
+                    payload = json.loads(error.read().decode())
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    payload = {}
+                return {"payload": payload, "error": _safe_error(error)}
+
+        funded = _cached("zai:probe", probe, PAYG_PROBE_CACHE_TTL)
+        if not isinstance(funded, dict):
+            return _result("zai", "Z.ai / GLM", "balance", None, "USD", error="provider data unavailable")
+        if funded.get("ok") is False:
+            return _result("zai", "Z.ai / GLM", "balance", None, "USD", error=_unavailable(funded))
+        payload = _dict(funded.get("payload")) or funded
+        error = _dict(payload.get("error"))
+        codes = (_number(payload.get("code")), _number(error.get("code")))
+        messages = (payload.get("msg"), payload.get("message"), error.get("message"))
+        if 1113 in codes or any(isinstance(message, str) and "insufficient balance" in message.lower()
+                                for message in messages):
+            return _result("zai", "Z.ai / GLM", "balance", 0.0, "USD", "PAYG balance empty")
+        if funded.get("error"):
+            return _result("zai", "Z.ai / GLM", "balance", None, "USD",
+                           error=_safe_reason(funded.get("error")))
+        completed = (isinstance(payload.get("choices"), list) and bool(payload["choices"])) \
+            or (isinstance(payload.get("id"), str) and bool(payload["id"].strip()))
+        if not completed:
+            return _result("zai", "Z.ai / GLM", "balance", None, "USD",
+                           error="provider data unavailable")
+        return _result("zai", "Z.ai / GLM", "balance", None, "USD",
+                       "Funded (PAYG) - balance not exposed by API")
+
+    data = _dict(quota.get("data"))
+    limits = data.get("limits")
+    if _number(quota.get("code")) != 200 or quota.get("success") is not True or not isinstance(limits, list):
+        return _result("zai", "Z.ai / GLM", "balance", None, "USD", error="provider data unavailable")
+    windows = {_number(limit.get("unit")): _dict(limit) for limit in limits
+               if isinstance(limit, dict) and limit.get("type") == "TOKENS_LIMIT"}
+    five = windows.get(3.0, {})
+    weekly = windows.get(6.0, {})
+    if not five and not weekly:
+        return _result("zai", "Z.ai / GLM", "balance", None, "USD", error="provider data unavailable")
+    return _result("zai", "Z.ai / GLM", "balance", None, "USD", "GLM Coding Plan quota",
+                   plan="GLM Coding Plan", next_reset_at=five.get("nextResetTime"),
+                   weekly_reset_at=weekly.get("nextResetTime"),
+                   primary_usage_percent=five.get("percentage"), weekly_usage_percent=weekly.get("percentage"))
+
+
 def openrouter() -> dict:
     key = _key("OPENROUTER_API_KEY")
     if not key:
         return _result("openrouter", "OpenRouter", "balance", None, "USD", error="no API key")
-    d = _cached("openrouter", lambda: _get(
-        "https://openrouter.ai/api/v1/key",
-        {"Authorization": f"Bearer {key}"}))
-    if not isinstance(d, dict) or not isinstance(d.get("data"), dict):
-        return _result("openrouter", "OpenRouter", "balance", None, "USD", error=_unavailable(d))
-    data = d["data"]
-    limit = _number(data.get("limit"))
-    used = _number(data.get("usage")) or 0.0
-    remaining = (limit - used) if limit is not None else None
-    # limit null means no per-key ceiling at all — a healthy state, not a failure, so it
-    # carries its own flag instead of surfacing as "Unavailable".
+    headers = {"Authorization": f"Bearer {key}"}
+
+    def fetch() -> dict:
+        results = {}
+        for name, url in (
+            ("credits", "https://openrouter.ai/api/v1/credits"),
+            ("key", "https://openrouter.ai/api/v1/key"),
+        ):
+            try:
+                results[name] = {"ok": True, "data": _get(url, headers)}
+            except Exception as error:  # noqa: BLE001 - retain each endpoint's safe failure
+                results[name] = {"ok": False, "error": _safe_error(error)}
+        return results
+
+    cached = _cached("openrouter", fetch)
+    if _dict(cached).get("ok") is False:
+        return _result("openrouter", "OpenRouter", "balance", None, "USD", error=_unavailable(cached))
+    credits = _dict(_dict(cached).get("credits"))
+    key_result = _dict(_dict(cached).get("key"))
+    credit_data = _dict(_dict(credits.get("data")).get("data"))
+    key_data = _dict(_dict(key_result.get("data")).get("data"))
+    total_credits = _number(credit_data.get("total_credits"))
+    total_usage = _number(credit_data.get("total_usage"))
+    has_credits = credits.get("ok") is True and total_credits is not None and total_usage is not None
+    has_key = key_result.get("ok") is True and bool(key_data)
+
+    if not has_credits and not has_key:
+        return _result("openrouter", "OpenRouter", "balance", None, "USD",
+                       error=_unavailable(credits if credits.get("ok") is False else key_result))
+
+    windows = []
+    for label, field in (("24h", "usage_daily"), ("7d", "usage_weekly"), ("30d", "usage_monthly")):
+        value = _number(key_data.get(field))
+        if value is not None:
+            windows.append(f"{label} ${value:.2f}")
+
+    if has_credits:
+        detail = f"granted ${total_credits:.2f} / used ${total_usage:.2f}"
+    else:
+        key_used = _number(key_data.get("usage"))
+        detail = "credit unavailable" + (f" - key spend ${key_used:.2f}" if key_used is not None else "")
+    if windows:
+        detail += " · key " + " · ".join(windows)
+
+    key_limit = _number(key_data.get("limit"))
+    key_remaining = _number(key_data.get("limit_remaining"))
+    if key_limit is not None:
+        if key_remaining is None:
+            key_used = _number(key_data.get("usage"))
+            key_remaining = key_limit - key_used if key_used is not None else None
+        detail += f" · key limit ${key_limit:.2f}, " + (
+            f"${key_remaining:.2f} left" if key_remaining is not None else "? left")
+
+    # This flag describes only the key's optional spending ceiling. The wallet remains
+    # the headline whenever credits answered, including when it is empty or overdrawn.
+    wallet = total_credits - total_usage if has_credits else None
+    unlimited = has_credits and has_key and key_data.get("limit") is None
+    limit_reached = wallet is not None and wallet > 0 and key_remaining is not None and key_remaining <= 0
     return _result("openrouter", "OpenRouter", "balance",
-                   remaining, "USD", f"used ${used:.2f}" + (f" / ${limit:.2f}" if limit is not None else " (unlimited)"),
-                   unlimited=limit is None)
+                   wallet, "USD", detail, limit_reached=limit_reached, unlimited=unlimited)
 
 
 def nous() -> dict:
@@ -654,17 +779,18 @@ ADAPTERS = {
     "opencode": opencode,
     "commandcode": commandcode,
     "deepseek": deepseek,
+    "zai": zai,
 }
 
-ORDER = ["nous", "claude", "codex", "opencode", "commandcode", "openrouter", "deepseek"]
+ORDER = ["nous", "claude", "codex", "opencode", "commandcode", "openrouter", "deepseek", "zai"]
 
 # Fallback identity for a crash inside an adapter: a crashed usage-only provider must
 # not advertise itself as a balance provider (that would invent a phantom balance in
 # the combined headline and in the UI's balance-provider test).
-KINDS = {"nous": "balance", "commandcode": "balance", "openrouter": "balance", "deepseek": "balance",
+KINDS = {"nous": "balance", "commandcode": "balance", "openrouter": "balance", "deepseek": "balance", "zai": "balance",
          "claude": "usage", "codex": "usage", "opencode": "usage"}
 LABELS = {"nous": "Nous Portal", "claude": "Claude", "codex": "Codex", "opencode": "OpenCode",
-          "commandcode": "CommandCode", "openrouter": "OpenRouter", "deepseek": "DeepSeek"}
+          "commandcode": "CommandCode", "openrouter": "OpenRouter", "deepseek": "DeepSeek", "zai": "Z.ai / GLM"}
 
 
 @router.get("/summary")
@@ -686,7 +812,12 @@ def summary() -> dict:
 
 @router.post("/refresh")
 def refresh() -> dict:
+    # Refresh every normal provider, but retain the timestamped PAYG probe: it is a
+    # billable request and its longer TTL must survive a user-initiated refresh.
+    probe = _cache.get("zai:probe")
     _cache.clear()
+    if probe is not None:
+        _cache["zai:probe"] = probe
     return summary()
 
 

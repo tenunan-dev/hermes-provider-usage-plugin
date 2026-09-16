@@ -4,8 +4,8 @@ import test from 'node:test'
 import { createContext, SourceTextModule, SyntheticModule } from 'node:vm'
 
 const source = await readFile(new URL('./plugin.js', import.meta.url), 'utf8')
-const ids = ['nous', 'claude', 'codex', 'opencode', 'commandcode', 'openrouter', 'deepseek']
-const labels = ['Nous Portal', 'Claude', 'Codex', 'OpenCode', 'CommandCode', 'OpenRouter', 'DeepSeek']
+const ids = ['nous', 'claude', 'codex', 'opencode', 'commandcode', 'openrouter', 'deepseek', 'zai']
+const labels = ['Nous Portal', 'Claude', 'Codex', 'OpenCode', 'CommandCode', 'OpenRouter', 'DeepSeek', 'Z.ai / GLM']
 const providers = ids.map((id, index) => ({
   id, label: labels[index], ok: true,
   kind: [1, 2, 3].includes(index) ? 'usage' : 'balance',
@@ -104,6 +104,9 @@ const metadataRows = tree => nodes(tree).filter(node => node.type === 'dl').map(
   }
   return pairs
 })
+const providerFigures = tree => nodes(tree)
+  .filter(node => node.props.className === 'text-[0.75rem] font-medium tabular-nums')
+  .map(node => text(node.children))
 function toggle(app, index, checked) {
   checkboxes(app.render('chip'))[index].props.onChange({ target: { checked } })
 }
@@ -115,7 +118,7 @@ test('all known providers default visible, with labeled native checkboxes', asyn
   assert.ok(checkboxes(card).every(node => node.props.checked))
   assert.equal(nodes(card).filter(node => node.type === 'label').length, ids.length)
   assert.match(text(card), /Usage windows: 3 of 3 reporting/)
-  assert.match(text(card), /20.00 credits \+ \$20.00 USD/)
+  assert.match(text(card), /20.00 credits \+ \$30.00 USD/)
   assert.match(text(card), /Next reset/)
   assert.match(text(card), /Fixture plan/)
   app.unmount()
@@ -131,8 +134,8 @@ test('hiding updates rows, usage counts, both balance headlines, and survives re
   const card = app.render('chip')
   const pane = app.render('pane')
   assert.match(text(card), /Usage windows: 2 of 2 reporting/)
-  assert.match(text(card), /10.00 credits \+ \$10.00 USD/)
-  assert.match(text(pane), /10.00 credits \+ \$10.00 USD/)
+  assert.match(text(card), /10.00 credits \+ \$20.00 USD/)
+  assert.match(text(pane), /10.00 credits \+ \$20.00 USD/)
   for (const label of ['Nous Portal', 'Claude', 'OpenRouter']) {
     // Hidden names remain only in the configuration labels, never in data rows.
     assert.equal(text(card).split(label).length - 1, 1)
@@ -142,7 +145,7 @@ test('hiding updates rows, usage counts, both balance headlines, and survives re
   app.unmount()
   const reloaded = await mount(storage)
   assert.deepEqual(checkboxes(reloaded.render('chip')).map(node => node.props.checked),
-    [false, false, true, true, true, false, true])
+    [false, false, true, true, true, false, true, true])
   reloaded.unmount()
 })
 
@@ -155,7 +158,7 @@ test('validates stored IDs, removes duplicates, and recovers malformed settings'
   const storage = new Map([['visibleProviderIds', ['codex', 'codex', 'unknown', 42, null]]])
   const app = await mount(storage)
   assert.deepEqual(checkboxes(app.render('chip')).map(node => node.props.checked),
-    [false, false, true, false, false, false, false])
+    [false, false, true, false, false, false, false, false])
   toggle(app, 1, true)
   assert.deepEqual(storage.get('visibleProviderIds'), ['claude', 'codex'])
   app.unmount()
@@ -203,6 +206,35 @@ test('zero balance is red unless the plan is explicitly free', async () => {
     'var(--ui-text-tertiary)', 'var(--ui-text-tertiary)',
   ])
   app.unmount()
+})
+
+test('only balance providers use their detail as a missing-value headline', async () => {
+  const providers = [
+    { id: 'zai', label: 'Z.ai / GLM', ok: true, kind: 'balance', unit: 'USD', value: null,
+      detail: 'Funded (PAYG) - balance not exposed by API', plan: null },
+    { id: 'claude', label: 'Claude', ok: true, kind: 'usage', unit: '%', value: null,
+      detail: '5-hour window unavailable', plan: null },
+  ]
+  const app = await mount(new Map(), { data: { providers } })
+  const card = app.render('chip')
+  assert.deepEqual(providerFigures(card), ['Funded (PAYG) - balance not exposed by API', '—'])
+  assert.deepEqual(metadataRows(card).map(row => row.Plan), ['No plan', 'No plan'])
+  app.unmount()
+})
+
+test('only successfully read providers receive the no-plan fallback', async () => {
+  const failed = await mount(new Map(), { data: { providers: [
+    { id: 'codex', label: 'Codex', ok: false, error: 'provider request failed (HTTP 401)',
+      kind: 'usage', unit: '%', value: null, plan: null },
+  ] } })
+  assert.deepEqual(metadataRows(failed.render('chip')), [])
+  failed.unmount()
+
+  const healthy = await mount(new Map(), { data: { providers: [
+    { id: 'codex', label: 'Codex', ok: true, kind: 'usage', unit: '%', value: null, plan: null },
+  ] } })
+  assert.deepEqual(metadataRows(healthy.render('chip')), [{ Plan: 'No plan' }])
+  healthy.unmount()
 })
 
 test('an empty balance outranks a healthy usage window', async () => {
@@ -365,6 +397,49 @@ test('an unbounded account reads as unlimited, not as a failure', async () => {
     { id: 'deepseek', label: 'DeepSeek', ok: true, kind: 'balance', unit: 'USD', value: 10 }] } })
   assert.match(headline(mixed.render('chip')), /\$10\.00 USD \+ Unlimited/)
   mixed.unmount()
+})
+
+test('an unlimited OpenRouter key never masks a depleted wallet', async () => {
+  const depleted = { id: 'openrouter', label: 'OpenRouter', ok: true, kind: 'balance', unit: 'USD',
+    value: 0, unlimited: true, detail: 'granted $10.00 / used $10.00' }
+  const empty = await mount(new Map(), { data: { providers: [depleted] } })
+  const emptyCard = empty.render('chip')
+  assert.deepEqual(statuses(emptyCard), ['Balance depleted'])
+  assert.ok(!text(emptyCard).includes('No limit set'))
+  empty.unmount()
+
+  const funded = await mount(new Map(), { data: { providers: [{ ...depleted, value: 2.5 }] } })
+  const fundedCard = funded.render('chip')
+  assert.deepEqual(statuses(fundedCard), ['No limit set'])
+  assert.match(text(fundedCard), /\$2\.50 USD/)
+  funded.unmount()
+
+  const overdrawn = await mount(new Map(), { data: { providers: [{ ...depleted, value: -0.17 }] } })
+  assert.match(text(overdrawn.render('chip')), /-\$0\.17 USD/)
+  overdrawn.unmount()
+})
+
+test('only a valueless unlimited provider adds the headline suffix', async () => {
+  const providers = [
+    { id: 'openrouter', label: 'OpenRouter', ok: true, kind: 'balance', unit: 'USD', value: -0.17,
+      unlimited: true, detail: 'granted $10.00 / used $10.17' },
+    { id: 'deepseek', label: 'DeepSeek', ok: true, kind: 'balance', unit: 'USD', value: null,
+      unlimited: true, detail: 'Funded (PAYG) - balance not exposed by API' },
+  ]
+  const app = await mount(new Map(), { data: { providers } })
+  const card = app.render('chip')
+  assert.match(headline(card), /-\$0\.17 USD \+ Unlimited/)
+  assert.equal((headline(card).match(/Unlimited/g) || []).length, 1)
+  app.unmount()
+})
+
+test('does not repeat a detail line already used as the provider figure', async () => {
+  const detail = 'Funded (PAYG) - balance not exposed by API'
+  const app = await mount(new Map(), { data: { providers: [
+    { id: 'zai', label: 'Z.ai / GLM', ok: true, kind: 'balance', unit: 'USD', value: null, detail },
+  ] } })
+  assert.equal(text(app.render('chip')).split(detail).length - 1, 1)
+  app.unmount()
 })
 
 test('provider failures say why they failed', async () => {
