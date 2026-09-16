@@ -218,7 +218,8 @@ test('only balance providers use their detail as a missing-value headline', asyn
   const app = await mount(new Map(), { data: { providers } })
   const card = app.render('chip')
   assert.deepEqual(providerFigures(card), ['Funded (PAYG) - balance not exposed by API', '—'])
-  assert.deepEqual(metadataRows(card).map(row => row.Plan), ['No plan', 'No plan'])
+  // Plan absent is not a fact: with no plan, the whole metadata grid collapses.
+  assert.deepEqual(metadataRows(card), [])
   app.unmount()
 })
 
@@ -233,7 +234,8 @@ test('only successfully read providers receive the no-plan fallback', async () =
   const healthy = await mount(new Map(), { data: { providers: [
     { id: 'codex', label: 'Codex', ok: true, kind: 'usage', unit: '%', value: null, plan: null },
   ] } })
-  assert.deepEqual(metadataRows(healthy.render('chip')), [{ Plan: 'No plan' }])
+  // plan: null renders no Plan row at all — the grid collapses, so nothing else follows.
+  assert.deepEqual(metadataRows(healthy.render('chip')), [])
   healthy.unmount()
 })
 

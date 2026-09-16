@@ -192,7 +192,10 @@ function ProviderMetadata({ p }) {
     // A subscription period end is both the monthly window reset and the renewal;
     // show it once, under the label that carries more meaning to the reader.
     ['Monthly reset', sameInstant(p.monthly_reset_at, p.renewal_at) ? null : monthlyReset],
-    ['Plan', p.ok && !p.error ? (typeof p.plan === 'string' && p.plan.trim() ? p.plan.trim() : 'No plan') : null],
+    // Plan is only shown when the provider publishes one (Codex plus, Nous Free,
+    // CommandCode goat). "Plan absent" is not data: rendering a "No plan" placeholder
+    // for balance-only providers (OpenRouter, DeepSeek) manufactures a fact.
+    ['Plan', p.ok && !p.error && typeof p.plan === 'string' && p.plan.trim() ? p.plan.trim() : null],
     ['Renews', renews],
   ].filter(([, value]) => value)
   if (!entries.length) return null

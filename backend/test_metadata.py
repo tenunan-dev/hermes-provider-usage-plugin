@@ -85,7 +85,10 @@ class MetadataTests(unittest.TestCase):
                 "monthly": {"percent": 40, "resetsAt": DATE}}},
             "commandcode": {"credits": {"plan": "Pro", "credits": {"monthlyCredits": 20}, "windowLimits": {
                 "fiveHour": {"used": 12, "cap": 100, "resetAt": EPOCH * 1000},
-                "weekly": {"used": 95, "cap": 100, "resetAt": EPOCH * 1000}}}},
+                "weekly": {"used": 95, "cap": 100, "resetAt": EPOCH * 1000}}},
+                # The credits payload's "plan" above is not read: the subscriptions
+                # route's planId is the plan's only source (verified live).
+                "subscription": {"data": {"planId": "individual-goat", "currentPeriodEnd": DATE}}},
         }
         for provider, payload in fixtures.items():
             with self.subTest(provider=provider):
@@ -101,7 +104,14 @@ class MetadataTests(unittest.TestCase):
         monthly = self.adapter("opencode", fixtures["opencode"])
         self.assertEqual(monthly["monthly_usage_percent"], 40)
         self.assertEqual(monthly["monthly_reset_at"], DATE)
-        for provider in ("codex", "claude", "commandcode"):
+        for provider, payload in (("opencode", fixtures["opencode"]),
+                                  # CommandCode derives its monthly gauge from the
+                                  # billing period when the period end is live.
+                                  ("commandcode", fixtures["commandcode"])):
+            result = self.adapter(provider, payload)
+            self.assertEqual(result["monthly_reset_at"], DATE)
+        # Fixtures without a live billing period must not invent one.
+        for provider in ("codex", "claude"):
             with self.subTest(provider=provider):
                 result = self.adapter(provider, fixtures[provider])
                 self.assertIsNone(result["monthly_usage_percent"])

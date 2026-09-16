@@ -762,8 +762,15 @@ def commandcode() -> dict:
     # fully consumed window while `limited` is set. The top-level
     # `windowLimits.exceeded` is present-but-null on the live account, so it is
     # honoured only if a provider ever sets it true.
+    # The subscriptions route is the plan's only source: the credits payload carries
+    # no plan field (verified live). planId is "individual-goat" on a Go/GOAT account.
+    plan = subscription.get("planId")
+    plan = plan.strip() if isinstance(plan, str) and plan.strip() else None
+    # `_text()` is a number formatter and would render the id as "?"; the raw string
+    # passes through verbatim, never derived or prettified.
+    detail += f", plan {plan}" if plan else ""
     return _result("commandcode", "CommandCode", "balance", round(total, 2), "credits", detail,
-                   plan=balance_payload.get("plan") or _dict(balance_payload.get("subscription")).get("plan"),
+                   plan=plan,
                    renewal_at=period_end or _dict(balance_payload.get("subscription")).get("current_period_end"),
                    next_reset_at=_reset(five), weekly_reset_at=_reset(weekly), monthly_reset_at=period_end,
                    primary_usage_percent=percent(five), weekly_usage_percent=percent(weekly),
