@@ -82,6 +82,28 @@ function text(tree) {
   return tree.map(node => node && typeof node === 'object' ? text(node.children) : node ?? '').join(' ')
 }
 const checkboxes = tree => nodes(tree).filter(node => node.type === 'input' && node.props.type === 'checkbox')
+const dots = tree => nodes(tree).filter(node => node.type === 'span' && node.props.role === 'img')
+const statuses = tree => dots(tree).map(node => node.props['aria-label'])
+const progressbars = tree => nodes(tree)
+  .filter(node => node.props.role === 'progressbar')
+  .map(node => node.props['aria-label'])
+// The statusbar chip's own label is the combined headline (its rows are the per-provider
+// rows), so assert on that rather than on every "Unlimited" string in the card.
+const headline = tree => nodes(tree)
+  .map(node => node.props['aria-label'])
+  .find(label => typeof label === 'string' && label.startsWith('Open provider usage details'))
+// Each provider row's <dl> as {label: value}, so assertions can name the row.
+const metadataRows = tree => nodes(tree).filter(node => node.type === 'dl').map(dl => {
+  const pairs = {}
+  let label = null
+  for (const child of dl.children) {
+    if (child.type === 'dt') label = Array.isArray(child.children) ? child.children.join(' ') : child.children
+    else if (child.type === 'dd' && label) {
+      pairs[label] = Array.isArray(child.children) ? child.children.join(' ') : child.children
+    }
+  }
+  return pairs
+})
 function toggle(app, index, checked) {
   checkboxes(app.render('chip'))[index].props.onChange({ target: { checked } })
 }
@@ -155,4 +177,233 @@ test('all-hidden state persists and controls remain usable without provider data
     toggle(reloaded, 6, false)
     reloaded.unmount()
   }
+})
+
+test('zero balance is red unless the plan is explicitly free', async () => {
+  // Plan strings are synthetic: they pin the free/trial/none matcher, including
+  // the "freemium"/"nonexpiring"-style names that must NOT count as free.
+  const providers = [
+    { id: 'nous', label: 'Nous Portal', ok: true, kind: 'balance', unit: 'USD', value: 0, plan: 'Free' },
+    { id: 'deepseek', label: 'DeepSeek', ok: true, kind: 'balance', unit: 'USD', value: 0 },
+    { id: 'commandcode', label: 'CommandCode', ok: true, kind: 'balance', unit: 'credits', value: 0, plan: 'Trial' },
+    { id: 'openrouter', label: 'OpenRouter', ok: true, kind: 'balance', unit: 'USD', value: 0, plan: 'Freemium Plus' },
+    { id: 'claude', label: 'Claude', ok: true, kind: 'balance', unit: 'USD', value: 0, plan: '' },
+    { id: 'codex', label: 'Codex', ok: true, kind: 'balance', unit: 'USD', value: 0, plan: 'FreeTier' },
+    { id: 'opencode', label: 'OpenCode', ok: true, kind: 'balance', unit: 'USD', value: 0, plan: 'Free Plan' },
+  ]
+  const app = await mount(new Map(), { data: { providers } })
+  const tree = app.render('chip')
+  assert.deepEqual(statuses(tree),
+    ['No credits', 'Balance depleted', 'No credits', 'Balance depleted', 'Balance depleted',
+      'No credits', 'No credits'])
+  assert.deepEqual(dots(tree).map(node => node.props.style.background), [
+    'var(--ui-text-tertiary)', 'var(--ui-danger, var(--dt-destructive))',
+    'var(--ui-text-tertiary)', 'var(--ui-danger, var(--dt-destructive))',
+    'var(--ui-danger, var(--dt-destructive))',
+    'var(--ui-text-tertiary)', 'var(--ui-text-tertiary)',
+  ])
+  app.unmount()
+})
+
+test('an empty balance outranks a healthy usage window', async () => {
+  // CommandCode is the only provider reporting both a balance and usage windows,
+  // so a zero balance must not be masked by its (healthy) window percentages.
+  // Precedence pinned at both edges: a reached limit beats a healthy balance, and
+  // a free plan's zero balance beats healthy windows.
+  const providers = [
+    { id: 'commandcode', label: 'CommandCode', ok: true, kind: 'balance', unit: 'credits', value: 0,
+      plan: null, limit_reached: false, primary_usage_percent: 0, weekly_usage_percent: 0.07 },
+    { id: 'claude', label: 'Claude', ok: true, kind: 'usage', unit: '%', value: 12,
+      limit_reached: false, primary_usage_percent: 12, weekly_usage_percent: 20 },
+    { id: 'codex', label: 'Codex', ok: true, kind: 'usage', unit: '%', value: 100,
+      plan: 'plus', limit_reached: true, primary_usage_percent: 100, weekly_usage_percent: 73 },
+    { id: 'nous', label: 'Nous Portal', ok: true, kind: 'balance', unit: 'USD', value: 0,
+      plan: 'Free', limit_reached: false, primary_usage_percent: 12, weekly_usage_percent: 20 },
+    { id: 'deepseek', label: 'DeepSeek', ok: true, kind: 'balance', unit: 'USD', value: 0,
+      plan: null, limit_reached: true, primary_usage_percent: 0, weekly_usage_percent: 0.07 },
+  ]
+  const app = await mount(new Map(), { data: { providers } })
+  assert.deepEqual(statuses(app.render('chip')),
+    ['Balance depleted', 'Low usage', 'Rate limit reached', 'No credits', 'Rate limit reached'])
+  app.unmount()
+})
+
+test('hiding every balance provider does not read as an error', async () => {
+  const providers = [
+    { id: 'claude', label: 'Claude', ok: true, kind: 'usage', unit: '%', value: 12,
+      limit_reached: false, primary_usage_percent: 12, weekly_usage_percent: 20 },
+  ]
+  const app = await mount(new Map(), { data: { providers } })
+  const card = app.render('chip')
+  assert.match(text(card), /No balance providers/)
+  assert.ok(!text(card).includes('Unavailable'))
+  assert.match(text(app.render('pane')), /No balance providers/)
+  app.unmount()
+
+  // The same headline must still report a real failure, and must not claim a clean
+  // state when the backend returned no rows at all.
+  for (const rows of [
+    [{ id: 'deepseek', label: 'DeepSeek', ok: false, error: 'no API key', kind: 'balance', unit: 'USD', value: null }],
+    [],
+  ]) {
+    const mounted = await mount(new Map(), { data: { providers: rows } })
+    assert.match(text(mounted.render('chip')), /Unavailable/)
+    assert.ok(!text(mounted.render('chip')).includes('No balance providers'))
+    mounted.unmount()
+  }
+})
+
+test('configured window limits do not render as a reached rate limit', async () => {
+  // Live CommandCode shape: limited=true while neither window reports exceeded.
+  // The flag must not colour the row, and a real limit must not be masked by low usage.
+  const providers = [
+    { id: 'commandcode', label: 'CommandCode', ok: true, kind: 'balance', unit: 'credits', value: 0.3,
+      plan: null, limit_reached: false, primary_usage_percent: 0, weekly_usage_percent: 0.07 },
+    { id: 'opencode', label: 'OpenCode', ok: true, kind: 'usage', unit: '%', value: 12,
+      limit_reached: true, primary_usage_percent: 12, weekly_usage_percent: 20 },
+    { id: 'codex', label: 'Codex', ok: true, kind: 'usage', unit: '%', value: 100,
+      plan: 'plus', limit_reached: true, primary_usage_percent: 100, weekly_usage_percent: 73 },
+  ]
+  const app = await mount(new Map(), { data: { providers } })
+  assert.deepEqual(statuses(app.render('chip')),
+    ['Low usage', 'Rate limit reached', 'Rate limit reached'])
+  app.unmount()
+})
+
+test('monthly windows render only where a provider publishes one', async () => {
+  const providers = [
+    { id: 'commandcode', label: 'CommandCode', ok: true, kind: 'balance', unit: 'credits', value: 0.2,
+      limit_reached: false, primary_usage_percent: 0, weekly_usage_percent: 0.5, monthly_usage_percent: 99.7,
+      monthly_reset_at: '2026-09-21T15:33:47Z', renewal_at: '2026-09-21T15:33:47Z' },
+    { id: 'opencode', label: 'OpenCode', ok: true, kind: 'usage', unit: '%', value: 40,
+      limit_reached: false, primary_usage_percent: 12, weekly_usage_percent: 20, monthly_usage_percent: 40,
+      monthly_reset_at: '2026-10-01' },
+    { id: 'claude', label: 'Claude', ok: true, kind: 'usage', unit: '%', value: 12, plan: 'max',
+      limit_reached: false, primary_usage_percent: 12, weekly_usage_percent: 20 },
+    // Same instant as renews, written in the other shape: still one row.
+    { id: 'codex', label: 'Codex', ok: true, kind: 'usage', unit: '%', value: 12, plan: 'plus',
+      limit_reached: false, primary_usage_percent: 12, monthly_reset_at: '2026-10-01',
+      renewal_at: '2026-10-01T00:00:00Z' },
+    // One second apart is a different instant, and must keep both rows.
+    { id: 'deepseek', label: 'DeepSeek', ok: true, kind: 'balance', unit: 'USD', value: 12,
+      limit_reached: false, monthly_reset_at: '2026-11-05T07:00:00Z', renewal_at: '2026-11-05T07:00:01Z' },
+    // Identical strings: one row.
+    { id: 'nous', label: 'Nous Portal', ok: true, kind: 'balance', unit: 'USD', value: 12,
+      limit_reached: false, monthly_reset_at: '2026-12-01', renewal_at: '2026-12-01' },
+  ]
+  const app = await mount(new Map(), { data: { providers } })
+  const card = app.render('chip')
+  assert.deepEqual(progressbars(card), [
+    'CommandCode 5-hour usage', 'CommandCode weekly usage', 'CommandCode monthly usage',
+    'OpenCode 5-hour usage', 'OpenCode weekly usage', 'OpenCode monthly usage',
+    'Claude 5-hour usage', 'Claude weekly usage',
+    'Codex 5-hour usage',
+  ])
+  // A nearly spent monthly allowance is a real reading, not an error state, and a
+  // published reset date without a gauge leaves the balance row healthy.
+  assert.deepEqual(statuses(card),
+    ['High usage', 'Low usage', 'Low usage', 'Low usage', 'Healthy', 'Healthy'])
+  // Dedup keys on the instant, and names which row survived.
+  const rows = metadataRows(card)
+  assert.equal(rows.length, 6)
+  assert.equal(rows[0]['Monthly reset'], undefined)
+  assert.match(rows[1]['Monthly reset'], /Oct 1, 2026/)
+  assert.equal(rows[2]['Monthly reset'], undefined)
+  assert.equal(rows[3]['Monthly reset'], undefined)
+  assert.ok(rows[4]['Monthly reset'])
+  assert.ok(rows[4]['Renews'])
+  assert.equal(rows[5]['Monthly reset'], undefined)
+  app.unmount()
+})
+
+test('a free-sounding word inside a paid plan name does not exempt a zero balance', async () => {
+  const providers = [
+    { id: 'commandcode', label: 'CommandCode', ok: true, kind: 'balance', unit: 'credits', value: 0, plan: 'Post-Trial' },
+    { id: 'nous', label: 'Nous Portal', ok: true, kind: 'balance', unit: 'USD', value: 0, plan: 'Free Tier' },
+  ]
+  const app = await mount(new Map(), { data: { providers } })
+  assert.deepEqual(statuses(app.render('chip')), ['Balance depleted', 'No credits'])
+  app.unmount()
+})
+
+test('a usage window outside 0-100 renders as its bound, never verbatim', async () => {
+  const providers = [
+    { id: 'openrouter', label: 'OpenRouter', ok: true, kind: 'balance', unit: 'USD', value: 5,
+      limit_reached: false, primary_usage_percent: -20, monthly_usage_percent: 150 },
+  ]
+  const app = await mount(new Map(), { data: { providers } })
+  const card = app.render('chip')
+  const bars = nodes(card).filter(node => node.props.role === 'progressbar')
+  assert.deepEqual(bars.map(node => node.props['aria-valuetext']), ['0% used', '100% used'])
+  assert.deepEqual(bars.map(node => node.props['aria-valuenow']), [0, 100])
+  assert.match(text(card), /100% used/)
+  assert.ok(!text(card).includes('150'))
+  app.unmount()
+})
+
+test('an unbounded account reads as unlimited, not as a failure', async () => {
+  const providers = [
+    { id: 'openrouter', label: 'OpenRouter', ok: true, kind: 'balance', unit: 'USD', value: null,
+      unlimited: true, detail: 'used $10.17 (unlimited)' },
+  ]
+  const app = await mount(new Map(), { data: { providers } })
+  const card = app.render('chip')
+  assert.deepEqual(statuses(card), ['No limit set'])
+  assert.match(headline(card), /Unlimited/)
+  assert.match(text(card), /used \$10\.17 \(unlimited\)/)
+  app.unmount()
+
+  // An unbounded account must not mask a provider that failed to load at all.
+  const masked = await mount(new Map(), { data: { providers: [providers[0],
+    { id: 'deepseek', label: 'DeepSeek', ok: false, error: 'no API key', kind: 'balance', unit: 'USD', value: null }] } })
+  assert.match(headline(masked.render('chip')), /Unavailable/)
+  assert.ok(!headline(masked.render('chip')).includes('Unlimited'))
+  masked.unmount()
+
+  // A mixed headline names the unbounded provider instead of reading as the whole story.
+  const mixed = await mount(new Map(), { data: { providers: [providers[0],
+    { id: 'deepseek', label: 'DeepSeek', ok: true, kind: 'balance', unit: 'USD', value: 10 }] } })
+  assert.match(headline(mixed.render('chip')), /\$10\.00 USD \+ Unlimited/)
+  mixed.unmount()
+})
+
+test('provider failures say why they failed', async () => {
+  const cases = [
+    ['provider request failed (HTTP 403)', /refused this request \(403\)/],
+    ['provider request failed (HTTP 401)', /Session expired/],
+    ['provider request failed (HTTP 429)', /rate limiting/],
+    ['provider request failed (HTTP 500)', /server error/],
+    ['provider request timed out', /timed out/],
+    ['provider unreachable', /Could not reach/],
+    ['token expired — run `claude` once to refresh', /Session expired/],
+    ['no OAuth token', /No credentials found/],
+    ['no ~/.codex/auth.json', /No credentials found/],
+    ['something unexpected', /Could not load this provider/],
+  ]
+  for (const [error, expected] of cases) {
+    const providers = [{ id: 'claude', label: 'Claude', ok: false, error, kind: 'usage', unit: '%', value: null }]
+    const app = await mount(new Map(), { data: { providers } })
+    const card = app.render('chip')
+    assert.match(text(card), expected, `error=${error}`)
+    // The raw transport string itself stays out of the visible copy.
+    assert.ok(!text(card).includes(error.replace(/[.*+?^${}()|[\]\\]/g, '')), `leaked raw: ${error}`)
+    app.unmount()
+  }
+})
+
+test('a balance provider whose only window is monthly still gets the usage tier', async () => {
+  // Deliberate rule: the highest published window colours the dot for balance-kind
+  // rows too (primary/weekly already did before the monthly window existed), and the
+  // funded balance stays visible beside it.
+  const providers = [
+    { id: 'nous', label: 'Nous Portal', ok: true, kind: 'balance', unit: 'USD', value: 12.34,
+      plan: 'Hermes', limit_reached: false,
+      monthly_usage_percent: 95, monthly_reset_at: '2026-10-14T01:56:53Z' },
+  ]
+  const app = await mount(new Map(), { data: { providers } })
+  const card = app.render('chip')
+  assert.deepEqual(statuses(card), ['High usage'])
+  assert.deepEqual(progressbars(card), ['Nous Portal monthly usage'])
+  assert.match(text(card), /12\.34 USD/)
+  app.unmount()
 })

@@ -100,7 +100,10 @@ function useSummary(load) {
 }
 
 function displayValue(p) {
-  if (!p.ok || !Number.isFinite(p.value)) return `Unavailable${p.unit ? ` · ${p.unit}` : ''}`
+  if (!p.ok || p.error) return `Unavailable${p.unit ? ` · ${p.unit}` : ''}`
+  // The provider answered but publishes no headline number: an unbounded account has a
+  // name, a missing window does not (the bars under the row carry those percentages).
+  if (!Number.isFinite(p.value)) return p.unlimited ? 'Unlimited' : '—'
   if (p.unit === '%') return `${Math.round(p.value)}% used`
   if (p.unit === 'credits') return `${Number(p.value).toFixed(2)} credits`
   if (p.unit === 'USD') return `$${Number(p.value).toFixed(2)} USD`
@@ -117,19 +120,38 @@ function usageColor(percent) {
   return percent >= 90 ? 'var(--ui-danger, var(--dt-destructive))' : percent >= 60 ? 'var(--ui-accent)' : 'var(--ui-success)'
 }
 
+// A zero balance is only reassuring when the account is explicitly free. A
+// MISSING plan means "no subscription concept" (DeepSeek, OpenRouter), where a
+// zero balance really is out of money, so only free/trial/none are exempt.
+function isFreePlan(plan) {
+  if (typeof plan !== 'string') return false
+  // Split camelCase ("FreeTier") and read the FIRST word: a genuinely free account
+  // leads with it, while "Freemium Plus" and "Post-Trial" are paid plans that merely
+  // contain a free-sounding word, and a depleted balance there is real.
+  const [first = ''] = plan.trim().replace(/([a-z])([A-Z])/g, '$1 $2').trim().split(/\s+/)
+  return ['free', 'trial', 'none'].includes(first.toLowerCase())
+}
+
+function emptiedBalanceStatus(p) {
+  return isFreePlan(p.plan)
+    ? { color: 'var(--ui-text-tertiary)', label: 'No credits' }
+    : { color: 'var(--ui-danger, var(--dt-destructive))', label: 'Balance depleted' }
+}
+
 function providerStatus(p) {
   if (!p.ok || p.error) return { color: 'var(--ui-danger, var(--dt-destructive))', label: 'Unavailable' }
   if (p.limit_reached) return { color: 'var(--ui-danger, var(--dt-destructive))', label: 'Rate limit reached' }
-  const windows = [usagePercent(p), p.weekly_usage_percent].filter(Number.isFinite)
+  // An unbounded account is healthy, not "usage unavailable".
+  if (p.unlimited) return { color: 'var(--ui-success)', label: 'No limit set' }
+  // Checked before the windows: a window-limited provider (CommandCode) with an
+  // empty balance would otherwise render a healthy-looking "Low usage".
+  if (p.kind === 'balance' && Number.isFinite(p.value) && p.value <= 0) return emptiedBalanceStatus(p)
+  const windows = [usagePercent(p), p.weekly_usage_percent, p.monthly_usage_percent].filter(Number.isFinite)
   if (windows.length) {
     const highest = Math.max(...windows)
     return { color: usageColor(highest), label: highest >= 90 ? 'High usage' : highest >= 60 ? 'Moderate usage' : 'Low usage' }
   }
-  if (Number.isFinite(p.value)) {
-    return p.kind === 'balance' && p.value <= 0
-      ? { color: 'var(--ui-danger, var(--dt-destructive))', label: 'Balance depleted' }
-      : { color: 'var(--ui-success)', label: 'Healthy' }
-  }
+  if (Number.isFinite(p.value)) return { color: 'var(--ui-success)', label: 'Healthy' }
   return { color: 'var(--ui-accent)', label: 'Usage unavailable' }
 }
 
@@ -144,12 +166,25 @@ function formatDate(value) {
   ).format(date)
 }
 
+// Compare instants, not display strings: the same moment can arrive in different
+// shapes (date-only vs timestamp) and two different moments can share a minute.
+function sameInstant(a, b) {
+  const left = typeof a === 'string' ? Date.parse(a) : NaN
+  const right = typeof b === 'string' ? Date.parse(b) : NaN
+  return Number.isFinite(left) && Number.isFinite(right) && left === right
+}
+
 function ProviderMetadata({ p }) {
+  const renews = formatDate(p.renewal_at)
+  const monthlyReset = formatDate(p.monthly_reset_at)
   const entries = [
     ['Next reset', formatDate(p.next_reset_at)],
     ['Weekly reset', formatDate(p.weekly_reset_at)],
+    // A subscription period end is both the monthly window reset and the renewal;
+    // show it once, under the label that carries more meaning to the reader.
+    ['Monthly reset', sameInstant(p.monthly_reset_at, p.renewal_at) ? null : monthlyReset],
     ['Plan', typeof p.plan === 'string' ? p.plan.trim() : null],
-    ['Renews', formatDate(p.renewal_at)],
+    ['Renews', renews],
   ].filter(([, value]) => value)
   if (!entries.length) return null
   return jsx('dl', {
@@ -163,6 +198,7 @@ function ProviderMetadata({ p }) {
 
 function UsageBar({ provider, label, value }) {
   if (!Number.isFinite(value)) return null
+  // Clamp once: the bar, the colour tier and the label must tell the same story.
   const percent = Math.max(0, Math.min(100, value))
   return jsxs('div', {
     style: { display: 'grid', gridTemplateColumns: '3.25rem minmax(0, 1fr) 4.5rem', alignItems: 'center', gap: 8, fontSize: '0.625rem', color: 'var(--ui-text-secondary)' },
@@ -174,26 +210,34 @@ function UsageBar({ provider, label, value }) {
         'aria-valuemin': 0,
         'aria-valuemax': 100,
         'aria-valuenow': percent,
-        'aria-valuetext': `${Math.round(value)}% used`,
+        'aria-valuetext': `${Math.round(percent)}% used`,
         style: { height: 5, overflow: 'hidden', borderRadius: 999, background: 'var(--ui-stroke-tertiary)' },
         children: jsx('div', {
-          style: { height: '100%', borderRadius: 'inherit', background: usageColor(value), width: `${percent}%` },
+          style: { height: '100%', borderRadius: 'inherit', background: usageColor(percent), width: `${percent}%` },
         }),
       }),
-      jsx('span', { style: { textAlign: 'right', fontVariantNumeric: 'tabular-nums' }, children: `${Math.round(value)}% used` }),
+      jsx('span', { style: { textAlign: 'right', fontVariantNumeric: 'tabular-nums' }, children: `${Math.round(percent)}% used` }),
     ],
   })
 }
 
-// Provider failures can contain raw API responses. Only render safe, local copy.
+// Provider failures now arrive with their reason (HTTP code, timeout, unreachable,
+// missing credentials), so say which one it was — a bare "could not load" is what made
+// the card useless for telling a rate limit from a revoked key.
 function providerError(error) {
   const message = String(error || '')
-  if (/expired/i.test(message)) return 'Session expired. Sign in to the provider again, then refresh.'
-  if (/no .*key|no .*token|no .*auth\.json|401|403/i.test(message)) {
-    return 'Authentication unavailable. Check the provider sign-in or API key, then refresh.'
+  if (/expired|HTTP 401/i.test(message)) return 'Session expired. Sign in to the provider again, then refresh.'
+  if (/HTTP 403/i.test(message)) {
+    return 'The provider refused this request (403). Check the account plan or sign-in, then refresh.'
   }
-  if (/429|rate.limit/i.test(message)) return 'Rate limit reached. Wait a moment, then refresh.'
-  if (/timeout|timed out/i.test(message)) return 'Provider timed out. Try refreshing.'
+  if (/HTTP 429|rate limit/i.test(message)) return 'The provider is rate limiting this check. Wait a moment, then refresh.'
+  if (/HTTP 4\d\d/.test(message)) return 'The provider rejected this request. Check the account sign-in, then refresh.'
+  if (/HTTP 5\d\d/.test(message)) return 'The provider had a server error. Try refreshing.'
+  if (/timed out|timeout/i.test(message)) return 'Provider timed out. Try refreshing.'
+  if (/unreachable/i.test(message)) return 'Could not reach the provider. Check the network, then refresh.'
+  if (/no api ?key|no oauth token|no access token|no ~\//i.test(message)) {
+    return 'No credentials found for this provider.'
+  }
   return 'Could not load this provider. Try refreshing.'
 }
 
@@ -205,7 +249,22 @@ function balanceSummary(providers) {
       totals.set(p.unit, (totals.get(p.unit) || 0) + p.value)
     }
   }
-  return [...totals].map(([unit, value]) => displayValue({ ok: true, unit, value })).join(' + ') || 'Unavailable'
+  // No balance provider visible is a configuration choice, not a failure. Rows that
+  // exist but cannot be read stay "Unavailable", and no rows at all means we know
+  // nothing, so it must not claim a clean state either.
+  if (!totals.size) {
+    const balances = providers.filter(p => p.kind === 'balance')
+    if (!providers.length) return 'Unavailable'
+    // Only claim "Unlimited" when nothing failed: an unbounded account must not mask a
+    // provider that could not be read at all.
+    if (balances.some(p => p.unlimited) && !balances.some(p => !p.ok)) return 'Unlimited'
+    return balances.length ? 'Unavailable' : 'No balance providers'
+  }
+  const parts = [...totals].map(([unit, value]) => displayValue({ ok: true, unit, value }))
+  // An unbounded provider adds no number, but it is part of the picture — say so rather
+  // than letting the total read as the whole balance.
+  if (providers.some(p => p.kind === 'balance' && p.unlimited)) parts.push('Unlimited')
+  return parts.join(' + ')
 }
 
 function ProviderDetailRow({ p }) {
@@ -243,6 +302,7 @@ function ProviderDetailRow({ p }) {
       }),
       jsx(UsageBar, { provider: p.label, label: '5-hour', value: percent }),
       jsx(UsageBar, { provider: p.label, label: 'Weekly', value: failed ? null : p.weekly_usage_percent }),
+      jsx(UsageBar, { provider: p.label, label: 'Monthly', value: failed ? null : p.monthly_usage_percent }),
       failed ? jsx('div', {
         className: 'text-[0.6875rem] leading-snug',
         style: { color: 'var(--ui-danger, var(--dt-destructive))', overflowWrap: 'anywhere' },

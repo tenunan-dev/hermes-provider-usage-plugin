@@ -27,9 +27,12 @@ assert r.status_code == 200
 data = r.json()
 assert len(data["providers"]) == len(mod.ORDER)
 for provider in data["providers"]:
-    for field in ("plan", "renewal_at", "next_reset_at", "weekly_reset_at"):
+    for field in ("plan", "renewal_at", "next_reset_at", "weekly_reset_at", "monthly_reset_at"):
         assert field in provider
         assert provider[field] is None or isinstance(provider[field], str)
+    for field in ("primary_usage_percent", "weekly_usage_percent", "monthly_usage_percent"):
+        assert field in provider
+        assert provider[field] is None or isinstance(provider[field], float)
 for p in data["providers"]:
     flag = "OK " if p["ok"] else "ERR"
     print(f"  [{flag}] {p['label']:14} {p['value']} {p['unit']:8} {p['detail'][:60]} {('| ' + str(p['error'])[:50]) if p['error'] else ''}")

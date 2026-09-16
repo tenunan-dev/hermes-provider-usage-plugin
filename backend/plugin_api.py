@@ -7,13 +7,21 @@
 #   {"id", "label", "kind": "balance"|"usage", "value": float, "unit": str,
 #    "detail": str, "ok": bool, "error": str|None, "ts": iso,
 #    "plan": str|None, "renewal_at": iso|None, "next_reset_at": iso|None,
-#    "weekly_reset_at": iso|None, "primary_usage_percent": float|None,
-#    "weekly_usage_percent": float|None, "limit_reached": bool}
+#    "weekly_reset_at": iso|None, "monthly_reset_at": iso|None,
+#    "primary_usage_percent": float|None, "weekly_usage_percent": float|None,
+#    "monthly_usage_percent": float|None, "limit_reached": bool, "unlimited": bool}
+#
+# Window vocabulary: primary = shortest rolling window (5h), weekly, monthly.
+# A provider leaves a window null when it has no such concept. One exception:
+# CommandCode publishes no monthly cap, so its monthly gauge is derived from two
+# published period figures — see commandcode().
 from __future__ import annotations
 
 import json
 import math
 import os
+import re
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -41,6 +49,37 @@ def _number(value: Any) -> float | None:
         return number if math.isfinite(number) else None
     except (ValueError, OverflowError):
         return None
+
+
+def _text(value: Any) -> str:
+    """Compact display number for detail strings: '?' when absent, no float noise."""
+    number = _number(value)
+    if number is None:
+        return "?"
+    return f"{number:.2f}".rstrip("0").rstrip(".") or "0"
+
+
+def _now() -> datetime:
+    """Current UTC time; wrapped so tests can pin it."""
+    return datetime.now(timezone.utc)
+
+
+def _future(iso: Any) -> bool:
+    """True when an ISO UTC instant is still ahead of now.
+
+    Dates a period-scoped figure: once a period has ended, the provider's own numbers
+    may already belong to different periods, so the figure must not be published.
+    Date-only values are accepted (``_iso_date`` preserves them) and read as midnight UTC.
+    """
+    if not isinstance(iso, str) or not iso:
+        return False
+    try:
+        parsed = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed > _now()
 
 
 def _iso_date(value: Any) -> str | None:
@@ -98,7 +137,48 @@ def _safe_error(error: Exception) -> str:
         return f"provider request failed (HTTP {error.code})"
     if isinstance(error, TimeoutError):
         return "provider request timed out"
+    if isinstance(error, urllib.error.URLError):
+        return "provider unreachable"
     return "provider data unavailable"
+
+
+# Every reason this module is allowed to publish. Anything else — a provider payload that
+# happens to carry its own `error` key, for instance — is replaced by the generic message,
+# so foreign text can never reach the client through us.
+_SAFE_REASONS = (
+    "provider request timed out",
+    "provider unreachable",
+    "provider data unavailable",
+    "no OAuth token",
+    "no access token",
+    "no API key",
+    "no apiKey in auth.json",
+    "no ~/.codex/auth.json",
+    "no ~/.commandcode/auth.json",
+    "token expired — run `claude` once to refresh",
+)
+_SAFE_HTTP = re.compile("^provider request failed [(]HTTP [0-9][0-9][0-9][)]$")
+
+
+def _safe_reason(text: Any, fallback: str = "provider data unavailable") -> str:
+    """Pass through only text this module authored; anything else falls back."""
+    if isinstance(text, str) and (text in _SAFE_REASONS or _SAFE_HTTP.match(text)):
+        return text
+    return fallback
+
+
+def _unavailable(cached: Any, fallback: str = "provider data unavailable") -> str:
+    """Why a provider could not be read: a transport failure if there was one, else a
+    shape problem.
+
+    `_cached` stores {"ok": False, "error": <reason>} instead of raising, and the adapters
+    used to discard it — so every 401, 403, 429 and timeout reached the card as the same
+    generic message. The reason is passed through `_safe_reason`, which admits only
+    vocabulary this module authors.
+    """
+    if isinstance(cached, dict) and cached.get("ok") is False:
+        return _safe_reason(cached.get("error"), fallback)
+    return fallback
 
 
 def _hermes_home() -> Path:
@@ -183,17 +263,23 @@ def _cached(key: str, fn):
 
 
 def _result(pid: str, label: str, kind: str, value, unit: str, detail: str = "", error: str | None = None,
-            *, plan=None, renewal_at=None, next_reset_at=None, weekly_reset_at=None,
-            primary_usage_percent=None, weekly_usage_percent=None, limit_reached=False) -> dict:
+            *, plan=None, renewal_at=None, next_reset_at=None, weekly_reset_at=None, monthly_reset_at=None,
+            primary_usage_percent=None, weekly_usage_percent=None, monthly_usage_percent=None,
+            limit_reached=False, unlimited=False) -> dict:
     return {
         "id": pid, "label": label, "kind": kind,
         "value": _number(value), "unit": unit, "detail": detail,
         "ok": error is None, "error": error, "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "plan": _plan(plan), "renewal_at": _iso_date(renewal_at),
         "next_reset_at": _iso_date(next_reset_at), "weekly_reset_at": _iso_date(weekly_reset_at),
+        "monthly_reset_at": _iso_date(monthly_reset_at),
         "primary_usage_percent": _number(primary_usage_percent),
         "weekly_usage_percent": _number(weekly_usage_percent),
+        "monthly_usage_percent": _number(monthly_usage_percent),
         "limit_reached": limit_reached is True,
+        # The provider answered and reports no ceiling at all (OpenRouter with no
+        # per-key limit). Distinct from a failure, so the card must not call it one.
+        "unlimited": unlimited is True,
     }
 
 
@@ -207,11 +293,11 @@ def deepseek() -> dict:
         "https://api.deepseek.com/user/balance",
         {"Authorization": f"Bearer {key}"}))
     if not isinstance(d, dict) or not isinstance(d.get("balance_infos"), list) or not d["balance_infos"]:
-        return _result("deepseek", "DeepSeek", "balance", None, "USD", error="provider data unavailable")
+        return _result("deepseek", "DeepSeek", "balance", None, "USD", error=_unavailable(d))
     bal = _dict(d["balance_infos"][0])
     return _result("deepseek", "DeepSeek", "balance",
                    _number(bal.get("total_balance")), bal.get("currency") if bal.get("currency") in ("USD", "CNY") else "USD",
-                   f"avail {_number(bal.get('granted_balance'))}, pending {_number(bal.get('topped_up_balance'))}")
+                   f"avail {_text(bal.get('granted_balance'))}, pending {_text(bal.get('topped_up_balance'))}")
 
 
 def openrouter() -> dict:
@@ -222,13 +308,16 @@ def openrouter() -> dict:
         "https://openrouter.ai/api/v1/key",
         {"Authorization": f"Bearer {key}"}))
     if not isinstance(d, dict) or not isinstance(d.get("data"), dict):
-        return _result("openrouter", "OpenRouter", "balance", None, "USD", error="provider data unavailable")
+        return _result("openrouter", "OpenRouter", "balance", None, "USD", error=_unavailable(d))
     data = d["data"]
     limit = _number(data.get("limit"))
     used = _number(data.get("usage")) or 0.0
     remaining = (limit - used) if limit is not None else None
+    # limit null means no per-key ceiling at all — a healthy state, not a failure, so it
+    # carries its own flag instead of surfacing as "Unavailable".
     return _result("openrouter", "OpenRouter", "balance",
-                   remaining, "USD", f"used ${used:.2f}" + (f" / ${limit:.2f}" if limit else " (unlimited)"))
+                   remaining, "USD", f"used ${used:.2f}" + (f" / ${limit:.2f}" if limit is not None else " (unlimited)"),
+                   unlimited=limit is None)
 
 
 def nous() -> dict:
@@ -251,53 +340,124 @@ def nous() -> dict:
     d = _cached("nous", lambda: _get(f"{base}/api/oauth/account",
                                      {"Authorization": f"Bearer {tok}"}))
     if not isinstance(d, dict) or "paid_service_access" not in d:
-        return _result("nous", "Nous Portal", "balance", None, "credits", error="provider data unavailable")
+        return _result("nous", "Nous Portal", "balance", None, "credits", error=_unavailable(d))
     paid = _dict(d.get("paid_service_access"))
     sub = _dict(d.get("subscription"))
     total = _number(paid.get("total_usable_credits"))
     if total is None:
-        return _result("nous", "Nous Portal", "balance", None, "credits", error="provider data unavailable")
+        return _result("nous", "Nous Portal", "balance", None, "credits", error=_unavailable(d))
     detail = f"plan {_plan(sub.get('plan')) or '?'}, renews {(_iso_date(sub.get('current_period_end')) or '?')[:10]}"
+    # Monthly allowance gauge: credits granted for the period versus what is left.
+    # The clamp hides one ambiguity on purpose — rollover or purchased credits can
+    # leave more than the grant, which reads as 0% rather than a negative use.
+    granted, left = _number(sub.get("monthly_credits")), _number(sub.get("credits_remaining"))
+    monthly_pct = None
+    if granted is not None and granted > 0 and left is not None:
+        monthly_pct = round(max(0.0, min(1.0, (granted - left) / granted)) * 100, 1)
     return _result("nous", "Nous Portal", "balance", round(total, 2), "USD", detail,
-                   plan=sub.get("plan"), renewal_at=sub.get("current_period_end"))
+                   plan=sub.get("plan"), renewal_at=sub.get("current_period_end"),
+                   monthly_reset_at=sub.get("current_period_end"),
+                   monthly_usage_percent=monthly_pct)
+
+
+CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials"
+
+
+def _keychain_claude_entry() -> dict:
+    """The macOS login-keychain copy of Claude Code's credentials, or {}.
+
+    `security -w` prints only the item payload. stdin is closed so the call cannot fall
+    back to reading a terminal, and the timeout bounds a keychain that wants interaction;
+    a keychain that refuses simply yields no entry.
+    """
+    try:
+        found = subprocess.run(["security", "find-generic-password", "-s", CLAUDE_KEYCHAIN_SERVICE, "-w"],
+                               capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL)
+        if found.returncode != 0 or not found.stdout.strip():
+            return {}
+        return _dict(_dict(json.loads(found.stdout)).get("claudeAiOauth"))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+
+
+def _claude_credentials() -> tuple[str | None, float | None, str | None]:
+    """Claude Code's OAuth blob as (token, expiresAt in ms, subscription type).
+
+    The credentials file is read first, and the login keychain only when the file cannot
+    serve: the CLI rewrites the file rarely, so the keychain can hold a token hours newer
+    than the file (verified live — file expired 12:53, keychain valid to 23:30), but
+    shelling out on every request would add latency and could raise a keychain prompt.
+
+    Freshness order: a token whose stated expiry is still ahead beats one that states no
+    expiry, which beats a known-expired one — an absent expiry is unknown, not expired.
+    Nothing beyond the token itself leaves this function.
+    """
+    now_ms = time.time() * 1000
+    file_entry: dict = {}
+    try:
+        file_entry = _dict(_dict(json.loads(
+            (Path.home() / ".claude" / ".credentials.json").read_text())).get("claudeAiOauth"))
+    except (OSError, ValueError):
+        pass
+    file_expiry = _number(file_entry.get("expiresAt"))
+    if file_entry.get("accessToken") and (file_expiry is None or file_expiry > now_ms):
+        return file_entry["accessToken"], file_expiry, _plan(file_entry.get("subscriptionType"))
+
+    live, unknown, expired = [], [], []
+    for entry in (_keychain_claude_entry(), file_entry):
+        if not entry.get("accessToken"):
+            continue
+        expiry = _number(entry.get("expiresAt"))
+        if expiry is None:
+            unknown.append(entry)
+        elif expiry > now_ms:
+            live.append(entry)
+        else:
+            expired.append(entry)
+    pool = live or unknown or expired
+    if not pool:
+        return None, None, None
+    best = max(pool, key=lambda entry: _number(entry.get("expiresAt")) or 0.0)
+    return best["accessToken"], _number(best.get("expiresAt")), _plan(best.get("subscriptionType"))
 
 
 def claude() -> dict:
     """Claude subscription usage via GET api.anthropic.com/api/oauth/usage.
 
-    Token comes from Claude Code's ~/.claude/.credentials.json; Claude Code
-    refreshes it on use, so an expired token means 'run claude once'.
+    Credentials and the request are resolved inside the cached step, so a cache hit
+    touches neither the credentials file nor the keychain. Token: CLAUDE_CODE_OAUTH_TOKEN,
+    else Claude Code's own store (file first, then the macOS keychain). Expiry is never
+    judged pre-emptively from a file: the API's own 401 is the authoritative signal.
     """
-    token = _key("CLAUDE_CODE_OAUTH_TOKEN")
-    tok_path = Path.home() / ".claude" / ".credentials.json"
-    expires_at = None
-    plan = None
-    if not token:
+    override = _key("CLAUDE_CODE_OAUTH_TOKEN")
+
+    def sample() -> dict:
+        token, plan = override, None
+        if not token:
+            token, _expires_at, plan = _claude_credentials()
+        if not token:
+            return {"ok": False, "error": "no OAuth token", "plan": None}
         try:
-            auth = json.loads(tok_path.read_text())
-            oauth = _dict(_dict(auth).get("claudeAiOauth"))
-            plan = _plan(oauth.get("subscriptionType"))
-            token = oauth.get("accessToken")
-            expires_at = oauth.get("expiresAt")  # unix ms
-        except (OSError, AttributeError, json.JSONDecodeError):
-            pass
-    if not token:
-        return _result("claude", "Claude", "usage", None, "%", error="no OAuth token")
-    if isinstance(expires_at, (int, float)) and expires_at < time.time() * 1000:
+            payload = _get("https://api.anthropic.com/api/oauth/usage",
+                           {"Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20"})
+        except Exception as e:  # noqa: BLE001 - sanitised here, never the payload
+            error = _safe_error(e)
+            # An expired or revoked token answers 401 — verified live for both an expired
+            # and a garbage token. A 403 is an entitlement answer, so it keeps its reason.
+            if isinstance(e, urllib.error.HTTPError) and e.code == 401:
+                error = "token expired — run `claude` once to refresh"
+            return {"ok": False, "error": error, "plan": plan}
+        return {"ok": True, "error": None, "plan": plan, "data": payload}
+
+    outcome = _dict(_cached("claude", sample))
+    plan = outcome.get("plan")
+    if outcome.get("ok") is not True:
         return _result("claude", "Claude", "usage", None, "%",
-                       error="token expired — run `claude` once to refresh", plan=plan)
-
-    def _fetch():
-        req = urllib.request.Request(
-            "https://api.anthropic.com/api/oauth/usage",
-            headers={"Authorization": f"Bearer {token}",
-                     "anthropic-beta": "oauth-2025-04-20"})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return json.loads(resp.read().decode())
-
-    d = _cached("claude", _fetch)
-    if not isinstance(d, dict) or not any(k in d for k in ("five_hour", "seven_day")):
-        return _result("claude", "Claude", "usage", None, "%", error="provider data unavailable", plan=plan)
+                       error=_safe_reason(outcome.get("error")), plan=plan)
+    d = _dict(outcome.get("data"))
+    if not any(k in d for k in ("five_hour", "seven_day")):
+        return _result("claude", "Claude", "usage", None, "%",
+                       error="provider data unavailable", plan=plan)
     five = _dict(d.get("five_hour"))
     week = _dict(d.get("seven_day"))
     util = _number(five.get("utilization"))
@@ -305,7 +465,7 @@ def claude() -> dict:
     # OAuth usage returns percentages (unlike the fractional rate-limit headers).
     pct = round(util, 1) if util is not None else None
     weekly_pct = round(weekly_util, 1) if weekly_util is not None else None
-    detail = f"5h {pct}%" + (f", weekly {weekly_pct}%" if week else "")
+    detail = f"5h {_text(util)}%" + (f", weekly {_text(weekly_util)}%" if week else "")
     sub = _dict(d.get("subscription"))
     return _result("claude", "Claude", "usage", pct, "%", detail,
                    plan=d.get("plan_type") or d.get("plan") or sub.get("plan") or plan,
@@ -336,13 +496,13 @@ def codex() -> dict:
 
     d = _cached("codex", _fetch)
     if not isinstance(d, dict) or "rate_limit" not in d:
-        return _result("codex", "Codex", "usage", None, "%", error="provider data unavailable")
+        return _result("codex", "Codex", "usage", None, "%", error=_unavailable(d))
     rl = _dict(d.get("rate_limit"))
     five = _dict(rl.get("primary_window"))
     week = _dict(rl.get("secondary_window"))
     pct, weekly_pct = _number(five.get("used_percent")), _number(week.get("used_percent"))
     observed_at = _cache.get("codex", (time.time(), None))[0]
-    detail = f"5h {pct}%, weekly {weekly_pct}%, plan {_plan(d.get('plan_type')) or '?'}"
+    detail = f"5h {_text(five.get('used_percent'))}%, weekly {_text(week.get('used_percent'))}%, plan {_plan(d.get('plan_type')) or '?'}"
     return _result("codex", "Codex", "usage", pct, "%", detail,
                    plan=d.get("plan_type"), renewal_at=_dict(d.get("subscription")).get("current_period_end"),
                    next_reset_at=_reset(five, observed_at), weekly_reset_at=_reset(week, observed_at),
@@ -369,23 +529,32 @@ def opencode() -> dict:
     usage = _dict(_dict(d).get("usage"))
     rolling = _dict(usage.get("rolling"))
     if not usage:
-        return _result("opencode", "OpenCode", "usage", None, "%", error="provider data unavailable")
+        return _result("opencode", "OpenCode", "usage", None, "%", error=_unavailable(d))
     weekly = _dict(usage.get("weekly"))
     monthly = _dict(usage.get("monthly"))
     pct = _number(rolling.get("percent"))
-    detail = f"5h {pct}%, weekly {_number(weekly.get('percent'))}%"
+    detail = f"5h {_text(pct)}%, weekly {_text(weekly.get('percent'))}%"
     if monthly.get("status") == "rate-limited":
-        detail += f" (monthly {_number(monthly.get('percent'))}% — limited)"
+        detail += f" (monthly {_text(monthly.get('percent'))}% — limited)"
     return _result("opencode", "OpenCode", "usage", pct, "%", detail,
                    plan=d.get("plan") or _dict(d.get("subscription")).get("plan"),
                    renewal_at=_dict(d.get("subscription")).get("current_period_end"),
-                   next_reset_at=_reset(rolling), weekly_reset_at=_reset(weekly),
+                   next_reset_at=_reset(rolling), weekly_reset_at=_reset(weekly), monthly_reset_at=_reset(monthly),
                    primary_usage_percent=pct, weekly_usage_percent=weekly.get("percent"),
+                   monthly_usage_percent=monthly.get("percent"),
                    limit_reached=any(w.get("status") == "rate-limited" for w in (rolling, weekly, monthly)))
 
 
 def commandcode() -> dict:
-    """Command Code credits via GET https://api.commandcode.ai/alpha/billing/credits."""
+    """Command Code credits via GET /alpha/billing/credits, plus its monthly billing
+    period (GET /alpha/billing/subscriptions) and period consumption
+    (GET /alpha/usage/summary).
+
+    All three routes are sampled under ONE cache entry: the monthly gauge mixes
+    numbers from two of them, and separate TTLs could pair a fresh grant with the
+    previous period's consumption across a rollover. Each fetch fails independently
+    so a decoration route can never blank the balance row.
+    """
     tok_path = Path.home() / ".commandcode" / "auth.json"
     try:
         auth = json.loads(tok_path.read_text())
@@ -397,36 +566,84 @@ def commandcode() -> dict:
         return _result("commandcode", "CommandCode", "balance", None, "credits",
                        error="no apiKey in auth.json")
 
-    def _fetch():
-        req = urllib.request.Request(
-            "https://api.commandcode.ai/alpha/billing/credits",
-            headers={"Authorization": f"Bearer {token}",
-                     "Content-Type": "application/json",
-                     "User-Agent": "cli",
-                     "x-command-code-version": "1.53.0"})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return json.loads(resp.read().decode())
+    headers = {"Authorization": f"Bearer {token}",
+               "Content-Type": "application/json",
+               "User-Agent": "cli",
+               "x-command-code-version": "1.53.0"}
 
-    d = _cached("commandcode", _fetch)
-    credits = _dict(_dict(d).get("credits"))
+    def sample() -> dict:
+        """One instant, three routes; each failure is local to its own key."""
+        out: dict[str, Any] = {}
+        for name, path in (("credits", "billing/credits"),
+                           ("subscription", "billing/subscriptions"),
+                           ("usage", "usage/summary")):
+            try:
+                out[name] = _get(f"https://api.commandcode.ai/alpha/{path}", headers)
+            except Exception as e:  # noqa: BLE001 - never echo an exception payload
+                out[name] = {"ok": False, "error": _safe_error(e)}
+        return out
+
+    d = _dict(_cached("commandcode", sample))
+    balance_payload = _dict(d.get("credits"))
+    credits = _dict(balance_payload.get("credits"))
     if not credits:
-        return _result("commandcode", "CommandCode", "balance", None, "credits", error="provider data unavailable")
+        # Prefer the credits route's own failure; fall back to a bundle-level one.
+        return _result("commandcode", "CommandCode", "balance", None, "credits",
+                       error=_unavailable(balance_payload, _unavailable(d)))
     total = sum(_number(credits.get(field)) or 0 for field in ("monthlyCredits", "purchasedCredits", "freeCredits"))
-    wl = _dict(d.get("windowLimits"))
+    wl = _dict(balance_payload.get("windowLimits"))
     five = _dict(wl.get("fiveHour"))
     weekly = _dict(wl.get("weekly"))
+    subscription = _dict(_dict(d.get("subscription")).get("data"))
+    summary = _dict(d.get("usage"))
+    period_end = _iso_date(subscription.get("currentPeriodEnd"))
 
     def percent(window):
         used, cap = _number(window.get("used")), _number(window.get("cap"))
         return used / cap * 100 if used is not None and cap is not None and cap > 0 else None
 
-    detail = f"5h {_number(five.get('used'))}/{_number(five.get('cap'))} credits, weekly cap {_number(weekly.get('cap'))} credits"
+    def hit(window):
+        # Non-boolean encodings ("true", 1) are deliberately ignored: the provider
+        # returns real JSON booleans, and `limit_reached is True` downstream would
+        # drop a truthy non-bool anyway.
+        if window.get("exceeded") is True:
+            return True
+        # `limited` only corroborates: a fully consumed window is a hit even when
+        # the provider never sets `exceeded`, but `limited` alone is not one.
+        return wl.get("limited") is True and (percent(window) or 0) >= 100
+
+    detail = (f"5h {_text(five.get('used'))}/{_text(five.get('cap'))} credits, "
+              f"weekly cap {_text(weekly.get('cap'))} credits")
+    # The API publishes no monthly cap, so the billing period's grant is derived from
+    # the two numbers it does report for that period: monthly credits still remaining
+    # plus monthly credits already consumed. Guards: the summary must be scoped to the
+    # billing period (a lifetime figure is never a monthly one), the period end must be
+    # a real date that is still ahead of now (a period that has ended, or a rollover
+    # caught mid-sampling, can pair numbers from two different periods), so a
+    # percentage never travels without a live month. Assumes the monthly bucket is what
+    # those requests consumed; top-ups live in purchasedCredits and are outside this
+    # gauge. The two divisors are sampled under one cache entry for the same reason.
+    basis = str(summary.get("periodBasis") or "").strip().lower()
+    consumed = _number(summary.get("totalMonthlyCredits")) if basis == "billing-period" else None
+    remaining = _number(credits.get("monthlyCredits"))
+    monthly_pct = None
+    if _future(period_end) and consumed is not None and remaining is not None and consumed + remaining > 0:
+        # Clamped like the Nous gauge: a negative remaining (overage) can leave the
+        # ratio above 100, and a percentage is a display bound, not an open number.
+        monthly_pct = round(max(0.0, min(100.0, consumed / (consumed + remaining) * 100)), 1)
+    # `windowLimits.limited` reports that the account HAS window limits, not that
+    # they were hit (verified live: limited=True at 0.07% usage, exceeded=False on
+    # both windows). Only a hit sets limit_reached: a per-window `exceeded`, or a
+    # fully consumed window while `limited` is set. The top-level
+    # `windowLimits.exceeded` is present-but-null on the live account, so it is
+    # honoured only if a provider ever sets it true.
     return _result("commandcode", "CommandCode", "balance", round(total, 2), "credits", detail,
-                   plan=d.get("plan") or _dict(d.get("subscription")).get("plan"),
-                   renewal_at=_dict(d.get("subscription")).get("current_period_end"),
-                   next_reset_at=_reset(five), weekly_reset_at=_reset(weekly),
+                   plan=balance_payload.get("plan") or _dict(balance_payload.get("subscription")).get("plan"),
+                   renewal_at=period_end or _dict(balance_payload.get("subscription")).get("current_period_end"),
+                   next_reset_at=_reset(five), weekly_reset_at=_reset(weekly), monthly_reset_at=period_end,
                    primary_usage_percent=percent(five), weekly_usage_percent=percent(weekly),
-                   limit_reached=wl.get("limited") is True or five.get("exceeded") is True or weekly.get("exceeded") is True)
+                   monthly_usage_percent=monthly_pct,
+                   limit_reached=wl.get("exceeded") is True or hit(five) or hit(weekly))
 
 
 ADAPTERS = {
@@ -441,6 +658,14 @@ ADAPTERS = {
 
 ORDER = ["nous", "claude", "codex", "opencode", "commandcode", "openrouter", "deepseek"]
 
+# Fallback identity for a crash inside an adapter: a crashed usage-only provider must
+# not advertise itself as a balance provider (that would invent a phantom balance in
+# the combined headline and in the UI's balance-provider test).
+KINDS = {"nous": "balance", "commandcode": "balance", "openrouter": "balance", "deepseek": "balance",
+         "claude": "usage", "codex": "usage", "opencode": "usage"}
+LABELS = {"nous": "Nous Portal", "claude": "Claude", "codex": "Codex", "opencode": "OpenCode",
+          "commandcode": "CommandCode", "openrouter": "OpenRouter", "deepseek": "DeepSeek"}
+
 
 @router.get("/summary")
 def summary() -> dict:
@@ -449,7 +674,9 @@ def summary() -> dict:
         try:
             providers.append(ADAPTERS[pid]())
         except Exception as e:  # noqa: BLE001
-            providers.append(_result(pid, pid, "balance", None, "", error=_safe_error(e)))
+            kind = KINDS.get(pid, "balance")
+            providers.append(_result(pid, LABELS.get(pid, pid), kind, None,
+                                     "credits" if kind == "balance" else "%", error=_safe_error(e)))
     # Combined headline: sum of remaining balances (monetary-ish units),
     # plus count of providers in trouble.
     bal = sum(p["value"] for p in providers
