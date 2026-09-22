@@ -1,5 +1,7 @@
 """Offline coverage of provider metadata, partial payloads, and safe errors."""
+import email.message
 import json
+import pathlib
 import unittest
 import urllib.error
 from datetime import date, datetime, timezone
@@ -15,6 +17,9 @@ PERCENT_FIELDS = ("primary_usage_percent", "weekly_usage_percent", "monthly_usag
 DATE = "2026-09-14T00:00:00Z"
 EPOCH = 1789344000
 FIXTURE_VALUE = "fixture-value-for-tests-only"
+# Captured before any test patch runs: the suite mocks Path.read_text globally, so a
+# test that needs real file reading must use this reference, not the attribute.
+_REAL_READ_TEXT = pathlib.Path.read_text
 AUTH = json.dumps({
     "apiKey": FIXTURE_VALUE,
     "tokens": {"access_token": FIXTURE_VALUE},
@@ -36,10 +41,16 @@ class MetadataTests(unittest.TestCase):
             self.addCleanup(mocker.stop)
 
     def adapter(self, provider, payload):
-        # Claude resolves credentials and the request in one cached step, so its cached
-        # value wraps the provider payload rather than being it.
-        cached = ({"ok": True, "plan": payload.get("plan") if isinstance(payload, dict) else None,
-                   "data": payload} if provider == "claude" else payload)
+        # Claude wraps the payload with its credential-derived plan; OpenCode wraps it
+        # with the credential outcome, because both resolve credentials inside the
+        # cached step rather than being handed a bare provider payload.
+        if provider == "claude":
+            cached = {"ok": True, "plan": payload.get("plan") if isinstance(payload, dict) else None,
+                      "data": payload}
+        elif provider == "opencode":
+            cached = {"ok": True, "payload": payload}
+        else:
+            cached = payload
         with patch.object(pb, "_cached", return_value=cached):
             result = pb.ADAPTERS[provider]()
         encoded = json.dumps(result, allow_nan=False)
@@ -471,7 +482,8 @@ class MetadataTests(unittest.TestCase):
         """An expired or revoked token (401) gets actionable copy; every other transport
         failure keeps its own reason. Exercises the real sample step, not a mock."""
         def http(code, reason):
-            return urllib.error.HTTPError("https://api.anthropic.com/api/oauth/usage", code, reason, None, None)
+            return urllib.error.HTTPError("https://api.anthropic.com/api/oauth/usage", code, reason,
+                                         email.message.Message(), None)
 
         with patch.object(pb, "_key", return_value=None):
             for label, raised, expected in (("401", http(401, "Unauthorized"), "token expired"),
@@ -552,6 +564,93 @@ class MetadataTests(unittest.TestCase):
                     # Only an authentication failure is relabelled (see the claude test).
                     self.assertIn(error, result["error"])
                     self.assertNotEqual(result["error"], "provider data unavailable")
+
+    def test_opencode_uses_a_refused_credential_only_as_a_last_word(self):
+        """A 401/403 refuses one credential, not the account: the next configured key
+        must be tried, and only when every key is refused does the 403 surface."""
+        live = {"usage": {"rolling": {"percent": 10, "resetsAt": DATE},
+                          "weekly": {"percent": 15, "resetsAt": DATE}}}
+        calls = []
+
+        def fetch(url, headers, timeout=10.0):
+            calls.append(headers["Authorization"])
+            if "dead" in headers["Authorization"]:
+                raise urllib.error.HTTPError(url, 403, "Forbidden", email.message.Message(), None)
+            return live
+
+        with patch.object(pb, "_key_candidates", return_value=["dead-key", "good-key"]), \
+             patch.object(pb, "_get", side_effect=fetch), \
+             patch.object(pb, "_cached", side_effect=lambda key, fn, ttl=None: fn()):
+            result = pb.ADAPTERS["opencode"]()
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["primary_usage_percent"], 10)
+        self.assertEqual(len(calls), 2, "the refused key must not end the attempt")
+        self.assertIsNone(result["error"])
+
+        # Every key refused: the reason survives instead of a generic failure.
+        with patch.object(pb, "_key_candidates", return_value=["dead", "also-dead"]), \
+             patch.object(pb, "_get", side_effect=urllib.error.HTTPError("https://opencode.ai/zen/go/v1/usage", 403, "Forbidden",
+                                        email.message.Message(), None)), \
+             patch.object(pb, "_cached", side_effect=lambda key, fn, ttl=None: fn()):
+            result = pb.ADAPTERS["opencode"]()
+        self.assertFalse(result["ok"])
+        self.assertIn("HTTP 403", result["error"])
+
+    def test_opencode_stops_at_a_non_authentication_failure(self):
+        """A timeout is the endpoint's answer, not a credential's: do not spray the
+        remaining keys at a host that is already failing."""
+        calls = []
+
+        def fetch(url, headers, timeout=10.0):
+            calls.append(headers["Authorization"])
+            raise TimeoutError()
+
+        with patch.object(pb, "_key_candidates", return_value=["one", "two", "three"]), \
+             patch.object(pb, "_get", side_effect=fetch), \
+             patch.object(pb, "_cached", side_effect=lambda key, fn, ttl=None: fn()):
+            result = pb.ADAPTERS["opencode"]()
+        self.assertFalse(result["ok"])
+        self.assertIn("timed out", result["error"])
+        self.assertEqual(len(calls), 1, "a non-auth failure must not retry every key")
+
+    def test_env_refreshes_when_the_file_changes(self):
+        """A key rotated after the server started must become visible without a
+        restart: this is what left a subscribed account reporting 403.
+
+        Exercises `_refresh_env` directly — `_key` itself is mocked away for the whole
+        suite, so the one-line call from `_key` into this path is not reachable here.
+        """
+        import tempfile
+        from pathlib import Path as RealPath
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = pb.Path(tmp) / ".env"
+            env_file.write_text("OPENCODE_GO_API_KEY=first\n")
+            # `_REAL_READ_TEXT` is captured at import: the suite-wide mock replaces
+            # Path.read_text, so re-reading the attribute here would return the mock.
+            with patch.object(pb, "_HOMES", (pb.Path(tmp),)), \
+                 patch.object(RealPath, "read_text", new=_REAL_READ_TEXT):
+                pb._ENV_STATE = ()                      # pretend the server started fresh
+                pb._refresh_env()
+                self.assertEqual(pb._ENV.get("OPENCODE_GO_API_KEY"), "first")
+                env_file.write_text("OPENCODE_GO_API_KEY=second\n")
+                pb._refresh_env()
+                self.assertEqual(pb._ENV.get("OPENCODE_GO_API_KEY"), "second",
+                                 "a changed .env must be re-read")
+                # No change on disk: the reload must be skipped, not merely harmless.
+                with patch.object(pb, "_load_env", side_effect=AssertionError("reloaded anyway")):
+                    pb._refresh_env()
+
+    def test_key_candidates_offers_every_home_once(self):
+        """The refused-credential path depends on this ordering, and a duplicate
+        would spend a request re-trying a key already refused."""
+        with patch.object(pb, "_refresh_env"), \
+             patch.object(pb, "_key", return_value="primary"), \
+             patch.object(pb, "_read_env", side_effect=[
+                 {"OPENCODE_GO_API_KEY": "primary"},          # most specific home
+                 {"OPENCODE_GO_API_KEY": "fallback", "OTHER": "x"}]):
+            candidates = pb._key_candidates("OPENCODE_GO_API_KEY")
+        self.assertEqual(candidates[0], "primary")
+        self.assertEqual(candidates, ["primary", "fallback"])
 
     def test_crashed_adapter_keeps_its_identity(self):
         """The summary fallback must not relabel a usage-only provider as a balance one."""

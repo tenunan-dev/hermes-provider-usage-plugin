@@ -203,32 +203,95 @@ _HOMES: tuple[Path, ...] = tuple(dict.fromkeys(
     (HERMES_HOME, Path(os.environ.get("HERMES_PROFILE_HOME", HERMES_HOME)), DEFAULT_HOME)))
 
 
-def _load_env() -> dict[str, str]:
-    """Read KEY=VALUE pairs from every candidate .env (first write wins)."""
-    env: dict[str, str] = {}
-    for home in _HOMES:
-        path = home / ".env"
-        try:
-            for line in path.read_text().splitlines():
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                k, _, v = line.partition("=")
-                env.setdefault(k.strip(), v.strip().strip('"').strip("'"))
-        except OSError:
+def _env_paths() -> tuple[Path, ...]:
+    """Candidate .env files, weakest home first so a specific home overrides."""
+    return tuple(home / ".env" for home in reversed(_HOMES))
+
+
+def _read_env(path: Path) -> dict[str, str]:
+    pairs: dict[str, str] = {}
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return pairs
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
             continue
+        k, _, v = line.partition("=")
+        pairs[k.strip()] = v.strip().strip('"').strip("'")
+    return pairs
+
+
+def _env_state() -> tuple[tuple[str, int], ...]:
+    """(path, mtime_ns) per candidate .env — the refresh trigger."""
+    state = []
+    for path in _env_paths():
+        try:
+            state.append((str(path), path.stat().st_mtime_ns))
+        except OSError:
+            state.append((str(path), 0))
+    return tuple(state)
+
+
+def _load_env() -> dict[str, str]:
+    """Read KEY=VALUE pairs from every candidate .env (most specific home wins)."""
+    env: dict[str, str] = {}
+    for path in _env_paths():
+        env.update(_read_env(path))
     return env
 
 
 _ENV = _load_env()
+_ENV_STATE = _env_state()
+
+
+def _refresh_env() -> None:
+    """Re-read the .env files when one changed on disk.
+
+    A key rotated after the server started would otherwise stay invisible for the
+    whole process lifetime — that is exactly how the card reported a 403 for an
+    account whose newer key was already on disk.
+    """
+    global _ENV, _ENV_STATE
+    state = _env_state()
+    if state != _ENV_STATE:
+        _ENV, _ENV_STATE = _load_env(), state
 
 
 def _key(*names: str) -> str | None:
+    _refresh_env()
     for n in names:
         v = _ENV.get(n) or os.environ.get(n)
         if v:
             return v
     return None
+
+
+def _key_candidates(*names: str) -> list[str]:
+    """Every configured value for these names, most specific home first.
+
+    One credential can be refused while another is entitled (observed live: a
+    global .env holding a 403 key and a profile .env holding the working one), and
+    which file a server reads first depends on how it was started. The resolved
+    key leads; the remaining homes and the process environment follow.
+    """
+    _refresh_env()
+    found: list[str] = []
+    primary = _key(*names)
+    if primary:
+        found.append(primary)
+    for path in reversed(_env_paths()):  # most specific home first
+        pairs = _read_env(path)
+        for n in names:
+            v = pairs.get(n)
+            if v and v not in found:
+                found.append(v)
+    for n in names:
+        v = os.environ.get(n)
+        if v and v not in found:
+            found.append(v)
+    return found
 
 
 def _auth_json() -> dict:
@@ -642,24 +705,51 @@ def codex() -> dict:
 
 def opencode() -> dict:
     """OpenCode Zen Go usage windows (no public balance API yet)."""
-    key = _key("OPENCODE_API_KEY", "OPENCODE_ZEN_API_KEY", "OPENCODE_GO_API_KEY")
-    if not key:
+    keys = _key_candidates("OPENCODE_API_KEY", "OPENCODE_ZEN_API_KEY", "OPENCODE_GO_API_KEY")
+    if not keys:
         # OpenCode stores keys in ~/.local/share/opencode/auth.json
         try:
             auth = json.loads((Path.home() / ".local/share/opencode/auth.json").read_text())
-            key = (auth.get("opencode-go", {}) or {}).get("key") \
-                or (auth.get("opencode", {}) or {}).get("key")
+            for section in ("opencode-go", "opencode"):
+                candidate = (auth.get(section, {}) or {}).get("key")
+                if candidate:
+                    keys.append(candidate)
         except (OSError, json.JSONDecodeError):
             pass
-    if not key:
+    if not keys:
         return _result("opencode", "OpenCode", "usage", None, "%", error="no API key")
-    d = _cached("opencode", lambda: _get(
-        "https://opencode.ai/zen/go/v1/usage",
-        {"Authorization": f"Bearer {key}"}))
+
+    def sample() -> dict:
+        """Try each stored key until one is entitled.
+
+        A 401/403 refuses that credential, not the account: a dead key in one home
+        must not hide a working key in another (this is exactly the live case that
+        reported 403 for a subscribed account). Every other failure is final.
+        """
+        last_error = "provider data unavailable"
+        for key in keys:
+            try:
+                return {"ok": True, "payload": _get(
+                    "https://opencode.ai/zen/go/v1/usage",
+                    {"Authorization": f"Bearer {key}"})}
+            except urllib.error.HTTPError as error:
+                last_error = _safe_error(error)
+                if error.code not in (401, 403):
+                    break
+            except Exception as error:  # noqa: BLE001 - sanitised, never the payload
+                last_error = _safe_error(error)
+                break
+        return {"ok": False, "error": last_error}
+
+    outcome = _dict(_cached("opencode", sample))
+    if outcome.get("ok") is not True:
+        return _result("opencode", "OpenCode", "usage", None, "%",
+                       error=_safe_reason(outcome.get("error")))
+    d = _dict(outcome.get("payload"))
     usage = _dict(_dict(d).get("usage"))
     rolling = _dict(usage.get("rolling"))
     if not usage:
-        return _result("opencode", "OpenCode", "usage", None, "%", error=_unavailable(d))
+        return _result("opencode", "OpenCode", "usage", None, "%", error="provider data unavailable")
     weekly = _dict(usage.get("weekly"))
     monthly = _dict(usage.get("monthly"))
     pct = _number(rolling.get("percent"))
