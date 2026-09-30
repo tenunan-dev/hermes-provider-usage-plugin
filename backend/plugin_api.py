@@ -18,10 +18,13 @@
 from __future__ import annotations
 
 import json
+import importlib.util
 import math
 import os
 import re
 import subprocess
+import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -29,9 +32,20 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 
 router = APIRouter()
+
+# Must match the plugin folder name used by the dashboard route mount.
+PLUGIN_PREFIX = "/api/plugins/provider-balance"
+_RELOAD_LOCK = threading.Lock()
+
+
+def _is_plugin_route(route: Any) -> bool:
+    """True only for this plugin's own routes — anchored, so a sibling plugin whose
+    name merely starts with ours cannot be deleted by a reload."""
+    path = str(getattr(route, "path", ""))
+    return path == PLUGIN_PREFIX or path.startswith(PLUGIN_PREFIX + "/")
 
 CACHE_TTL = 120  # seconds
 PAYG_PROBE_CACHE_TTL = 15 * 60  # keep the billable Z.ai funding check infrequent
@@ -435,10 +449,23 @@ def zai() -> dict:
     limits = data.get("limits")
     if _number(quota.get("code")) != 200 or quota.get("success") is not True or not isinstance(limits, list):
         return _result("zai", "Z.ai / GLM", "balance", None, "USD", error="provider data unavailable")
-    windows = {_number(limit.get("unit")): _dict(limit) for limit in limits
-               if isinstance(limit, dict) and limit.get("type") == "TOKENS_LIMIT"}
-    five = windows.get(3.0, {})
-    weekly = windows.get(6.0, {})
+    # Z.ai renamed the plan windows' type to CREDIT_LIMIT; TOKENS_LIMIT is the older spelling. A payload
+    # that reports one unit under both types is ambiguous, so that window is published as absent rather
+    # than as an order-dependent number.
+    limits_by_unit: dict[Any, dict] = {}
+    conflicted: set = set()
+    for limit in limits:
+        if not isinstance(limit, dict) or limit.get("type") not in ("TOKENS_LIMIT", "CREDIT_LIMIT"):
+            continue
+        unit = _number(limit.get("unit"))
+        if unit in limits_by_unit:
+            conflicted.add(unit)
+        else:
+            limits_by_unit[unit] = _dict(limit)
+    for unit in conflicted:
+        limits_by_unit.pop(unit, None)
+    five = limits_by_unit.get(3.0, {})
+    weekly = limits_by_unit.get(6.0, {})
     if not five and not weekly:
         return _result("zai", "Z.ai / GLM", "balance", None, "USD", error="provider data unavailable")
     return _result("zai", "Z.ai / GLM", "balance", None, "USD", "GLM Coding Plan quota",
@@ -884,7 +911,7 @@ ADAPTERS = {
     "zai": zai,
 }
 
-ORDER = ["nous", "claude", "codex", "opencode", "commandcode", "openrouter", "deepseek", "zai"]
+ORDER = ["nous", "codex", "claude", "zai", "opencode", "commandcode", "deepseek", "openrouter"]
 
 # Fallback identity for a crash inside an adapter: a crashed usage-only provider must
 # not advertise itself as a balance provider (that would invent a phantom balance in
@@ -921,6 +948,60 @@ def refresh() -> dict:
     if probe is not None:
         _cache["zai:probe"] = probe
     return summary()
+
+
+@router.post("/restart")
+def restart(request: Request) -> dict:
+    # Plugin routes are mounted only at backend startup, so reload this module in place.
+    module_name = __name__
+    old = sys.modules.get(module_name)
+    if old is None or not getattr(old, "__file__", None):
+        return {"ok": False, "error": "loaded plugin module has no usable file"}
+    if not _RELOAD_LOCK.acquire(blocking=False):
+        return {"ok": False, "error": "reload already in progress"}
+    try:
+        path = Path(old.__file__).resolve()
+        if not path.is_file():
+            return {"ok": False, "error": "plugin module file does not exist"}
+        if path.parent != Path(__file__).resolve().parent:
+            return {"ok": False, "error": "refusing to reload a module outside the plugin directory"}
+        try:
+            spec = importlib.util.spec_from_file_location(module_name, path)
+            if spec is None or spec.loader is None:
+                raise ImportError("could not create module spec")
+            new = importlib.util.module_from_spec(spec)
+            sys.modules[module_name] = new
+            spec.loader.exec_module(new)
+        except Exception as exc:  # noqa: BLE001
+            sys.modules[module_name] = old
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:300]}
+        if not isinstance(getattr(new, "router", None), APIRouter):
+            sys.modules[module_name] = old
+            return {"ok": False, "error": "reloaded module did not define an APIRouter"}
+        # Carry the timestamped PAYG probe across the reload: it is a billable request with its
+        # own TTL (see refresh()), so re-importing must not trigger a fresh one.
+        probe = getattr(old, "_cache", {}).get("zai:probe")
+        if probe is not None and hasattr(new, "_cache"):
+            new._cache["zai:probe"] = probe
+        app = request.app
+        routes = list(app.router.routes)
+        first = next((index for index, route in enumerate(routes) if _is_plugin_route(route)), None)
+        if first is None:
+            sys.modules[module_name] = old
+            return {"ok": False, "error": "plugin routes are not mounted on this app"}
+        # Build the replacements first, then assign once: one atomic swap, no window
+        # where the namespace is unmounted, and never appended behind the app's
+        # catch-all GET route (which would shadow every GET route this plugin owns).
+        replacement = APIRouter()
+        replacement.include_router(new.router, prefix=PLUGIN_PREFIX)
+        kept = [route for route in routes if not _is_plugin_route(route)]
+        app.router.routes = kept[:first] + list(replacement.routes) + kept[first:]
+        app.openapi_schema = None  # dropped routes must not linger in a cached schema
+        route_count = sum(_is_plugin_route(route) for route in app.router.routes)
+        return {"ok": True, "module": module_name, "file": str(path), "pid": os.getpid(),
+                "routes": route_count, "reloaded_at": _now().isoformat().replace("+00:00", "Z")}
+    finally:
+        _RELOAD_LOCK.release()
 
 
 @router.get("/{provider_id}")

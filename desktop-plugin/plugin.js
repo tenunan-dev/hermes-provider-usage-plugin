@@ -1,12 +1,12 @@
 /**
  * provider-balance — Hermes desktop plugin.
  * Statusbar chip: combined remaining balance/credits across providers.
- * Pane: per-provider breakdown with balances and rate-limit windows.
+ * Pane: mirrors the chip's popup card (rich rows, windows, actions, settings).
  * Backend: ../dashboard/plugin_api.py (→ /api/plugins/provider-balance/*).
  */
 import {
   cn, haptic, host, queryClient,
-  useQuery, useQueryClient, useMutation,
+  useQuery, useMutation,
   Popover, PopoverContent, PopoverTrigger,
   STATUSBAR_AREAS, PANES_AREA, PALETTE_AREA,
 } from '@hermes/plugin-sdk'
@@ -16,18 +16,31 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 const ID = 'provider-balance'
 const QK = ['provider-balance', 'summary']
 const VISIBLE_PROVIDERS_KEY = 'visibleProviderIds'
+const REFRESH_MINUTES_KEY = 'refreshMinutes'
+const REFRESH_MINUTES = [2, 5, 10]
 // Keep the selectable IDs aligned with backend ORDER, even when data is unavailable.
 const PROVIDERS = [
   { id: 'nous', label: 'Nous Portal' },
-  { id: 'claude', label: 'Claude' },
   { id: 'codex', label: 'Codex' },
+  { id: 'claude', label: 'Claude' },
+  { id: 'zai', label: 'Z.ai / GLM' },
   { id: 'opencode', label: 'OpenCode' },
   { id: 'commandcode', label: 'CommandCode' },
-  { id: 'openrouter', label: 'OpenRouter' },
   { id: 'deepseek', label: 'DeepSeek' },
-  { id: 'zai', label: 'Z.ai / GLM' },
+  { id: 'openrouter', label: 'OpenRouter' },
 ]
 const PROVIDER_IDS = PROVIDERS.map(p => p.id)
+// 'No such API endpoint' is the dashboard's 404 for an unmounted plugin route:
+// the Python backend is only imported at server start, and only for plugins in
+// that profile's `plugins.enabled` allow-list. Say so instead of blaming the
+// network, because the fix is a config change plus a backend restart.
+const UNMOUNTED_BACKEND = /no such api endpoint|not found|\b404\b/i
+const REMOUNT_HINT =
+  'The plugin backend is not mounted on this profile. Run `hermes plugins enable provider-balance`, then quit and reopen Hermes.'
+
+function backendHint(...errors) {
+  return errors.some(e => e && UNMOUNTED_BACKEND.test(String(e.message || e))) ? ` ${REMOUNT_HINT}` : ''
+}
 
 function createProviderVisibility(storage) {
   const stored = storage.get(VISIBLE_PROVIDERS_KEY, PROVIDER_IDS)
@@ -47,6 +60,25 @@ function createProviderVisibility(storage) {
       const next = PROVIDER_IDS.filter(knownId => knownId === id ? visible : visibleIds.includes(knownId))
       storage.set(VISIBLE_PROVIDERS_KEY, next)
       visibleIds = next
+      listeners.forEach(listener => listener())
+    },
+  }
+}
+
+function createRefreshInterval(storage) {
+  const stored = storage.get(REFRESH_MINUTES_KEY, 2)
+  let minutes = REFRESH_MINUTES.includes(stored) ? stored : 2
+  const listeners = new Set()
+  return {
+    getSnapshot: () => minutes,
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+    set(value) {
+      if (!REFRESH_MINUTES.includes(value) || minutes === value) return
+      storage.set(REFRESH_MINUTES_KEY, value)
+      minutes = value
       listeners.forEach(listener => listener())
     },
   }
@@ -85,6 +117,37 @@ function ProviderSettings({ visibleIds, onVisibilityChange }) {
   })
 }
 
+function RefreshSettings({ minutes, onChange }) {
+  return jsxs('fieldset', {
+    style: { minWidth: 0, margin: '8px 0', padding: '8px 0 0', border: 0, borderTop: '1px solid var(--ui-stroke-secondary)' },
+    children: [
+      jsx('legend', {
+        className: 'text-[0.6875rem] font-medium text-(--ui-text-secondary)',
+        style: { padding: '0 6px 0 0' },
+        children: 'Refresh',
+      }),
+      jsx('div', {
+        style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(80px, 1fr))', gap: '2px 12px' },
+        children: REFRESH_MINUTES.map(value => jsxs('label', {
+          className: 'rounded text-[0.6875rem] text-(--ui-text-secondary) hover:bg-(--chrome-action-hover)',
+          style: { display: 'flex', alignItems: 'center', gap: 6, minHeight: 28, cursor: 'pointer' },
+          children: [
+            jsx('input', {
+              type: 'radio',
+              name: 'refreshMinutes',
+              value,
+              checked: minutes === value,
+              onChange: () => onChange(value),
+              style: { appearance: 'auto', accentColor: 'var(--ui-accent)', width: 14, height: 14, margin: 0, flexShrink: 0 },
+            }),
+            `${value} min`,
+          ],
+        }, value)),
+      }),
+    ],
+  })
+}
+
 function fmt(v, unit) {
   if (v === null || v === undefined) return '—'
   if (unit === '%') return `${Math.round(v)}%`
@@ -97,11 +160,11 @@ function formatMoney(v) {
   return amount < 0 ? `-$${Math.abs(amount).toFixed(2)}` : `$${amount.toFixed(2)}`
 }
 
-function useSummary(load) {
+function useSummary(load, minutes) {
   return useQuery({
     queryKey: QK,
     queryFn: () => load('/summary'),
-    refetchInterval: 120_000,
+    refetchInterval: minutes * 60_000,
   })
 }
 
@@ -336,13 +399,16 @@ function ProviderDetailRow({ p }) {
   })
 }
 
-function ProviderDetails({ data, visibleIds, onVisibilityChange, onRefresh, refreshing, loading, error }) {
+function ProviderDetails({ data, visibleIds, onVisibilityChange, refreshMinutes, onRefreshMinutesChange, onRefresh, refreshing, onRestart, restarting, loading, error, variant = 'popover' }) {
   const providers = visibleProviders(data, visibleIds)
   const usage = providers.filter(p => p.kind === 'usage')
   const failed = providers.filter(p => !p.ok).length
   return jsxs('div', {
     className: 'p-3 text-[0.75rem]',
-    style: { maxHeight: 'min(560px, var(--radix-popover-content-available-height, 70vh))', overflowY: 'auto' },
+    // The pane keeps its own scrolling container; the popover scrolls itself.
+    style: variant === 'pane'
+      ? { height: '100%', overflowY: 'auto' }
+      : { maxHeight: 'min(560px, var(--radix-popover-content-available-height, 70vh))', overflowY: 'auto' },
     'aria-busy': refreshing,
     children: [
       jsxs('div', {
@@ -354,17 +420,30 @@ function ProviderDetails({ data, visibleIds, onVisibilityChange, onRefresh, refr
               jsx('div', { className: 'mt-0.5 text-[0.6875rem] text-muted-foreground', children: 'Balances and rate-limit windows' }),
             ],
           }),
-          jsx('button', {
-            type: 'button',
-            className: 'shrink-0 rounded px-1.5 py-0.5 text-[0.625rem] text-(--ui-text-tertiary) transition-colors hover:bg-(--chrome-action-hover) hover:text-foreground',
-            onClick: onRefresh,
-            disabled: refreshing,
-            style: { minHeight: 28, opacity: refreshing ? 0.6 : 1 },
-            children: refreshing ? 'Refreshing…' : 'Refresh',
+          jsxs('div', {
+            className: 'flex shrink-0 items-center gap-1',
+            children: [
+              jsx('button', {
+                type: 'button',
+                className: 'shrink-0 rounded px-1.5 py-0.5 text-[0.625rem] text-(--ui-text-tertiary) transition-colors hover:bg-(--chrome-action-hover) hover:text-foreground',
+                'aria-label': "Restart this plugin's backend (reloads plugin_api.py without restarting the app)",
+                onClick: onRestart,
+                disabled: restarting,
+                style: { minHeight: 28, opacity: restarting ? 0.6 : 1 },
+                children: restarting ? 'Restarting…' : 'Restart backend',
+              }),
+              jsx('button', {
+                type: 'button',
+                className: 'shrink-0 rounded px-1.5 py-0.5 text-[0.625rem] text-(--ui-text-tertiary) transition-colors hover:bg-(--chrome-action-hover) hover:text-foreground',
+                onClick: onRefresh,
+                disabled: refreshing,
+                style: { minHeight: 28, opacity: refreshing ? 0.6 : 1 },
+                children: refreshing ? 'Refreshing…' : 'Refresh',
+              }),
+            ],
           }),
         ],
       }),
-      jsx(ProviderSettings, { visibleIds, onVisibilityChange }),
       data ? jsxs('div', {
         className: 'border-b border-(--ui-stroke-secondary) py-2.5',
         children: [
@@ -388,23 +467,47 @@ function ProviderDetails({ data, visibleIds, onVisibilityChange, onRefresh, refr
             className: 'py-4 text-[0.75rem] text-(--ui-text-secondary)',
             children: !visibleIds.length ? 'All providers are hidden. Select a provider above to show it.' : loading ? 'Loading provider data…' : 'No provider data available.',
           }) : null,
+      jsx(ProviderSettings, { visibleIds, onVisibilityChange }),
+      jsx(RefreshSettings, { minutes: refreshMinutes, onChange: onRefreshMinutesChange }),
       jsx('div', {
         className: 'mt-2 border-t border-(--ui-stroke-secondary) pt-2 text-[0.625rem] text-(--ui-text-quaternary)',
-        children: 'Refreshes every 2 minutes · Esc or click outside to close',
+        children: variant === 'pane'
+          ? `Refreshes every ${refreshMinutes} minutes`
+          : `Refreshes every ${refreshMinutes} minutes · Esc or click outside to close`,
       }),
     ],
   })
 }
 
-function Chip({ load, visibility }) {
-  const visibleIds = useSyncExternalStore(visibility.subscribe, visibility.getSnapshot)
-  const q = useSummary(load)
-  const data = q.data
-  const label = !visibleIds.length ? 'Σ No providers' : data ? `Σ ${balanceSummary(visibleProviders(data, visibleIds))}` : q.isError ? 'Σ Unavailable' : 'Σ …'
+// Shared refresh/restart mutations for every surface that renders the provider card,
+// so the pane and the statusbar chip cannot drift apart in behaviour.
+function useProviderActions(load) {
   const refresh = useMutation({
     mutationFn: () => load('/refresh', { method: 'POST' }),
     onSuccess: result => queryClient.setQueryData(QK, result),
   })
+  const restart = useMutation({
+    mutationFn: () => load('/restart', { method: 'POST' }),
+    onSuccess: result => {
+      if (result.ok === true) {
+        queryClient.invalidateQueries({ queryKey: QK })
+        host.notify({ kind: 'info', message: 'Plugin backend reloaded' })
+      } else {
+        host.notify({ kind: 'error', message: `Reload failed. ${result.error}` })
+      }
+    },
+    onError: err => host.notify({ kind: 'error', message: `Reload failed. Try again.${backendHint(err)}` }),
+  })
+  return { refresh, restart }
+}
+
+function Chip({ load, visibility, refreshInterval }) {
+  const visibleIds = useSyncExternalStore(visibility.subscribe, visibility.getSnapshot)
+  const refreshMinutes = useSyncExternalStore(refreshInterval.subscribe, refreshInterval.getSnapshot)
+  const q = useSummary(load, refreshMinutes)
+  const data = q.data
+  const label = !visibleIds.length ? 'Σ No providers' : data ? `Σ ${balanceSummary(visibleProviders(data, visibleIds))}` : q.isError ? 'Σ Unavailable' : 'Σ …'
+  const { refresh, restart } = useProviderActions(load)
   return jsxs(Popover, {
     children: [
       jsx(PopoverTrigger, {
@@ -439,10 +542,18 @@ function Chip({ load, visibility }) {
           data,
           visibleIds,
           onVisibilityChange: visibility.setVisible,
+          refreshMinutes,
+          onRefreshMinutesChange: refreshInterval.set,
           onRefresh: () => { haptic('tap'); refresh.mutate() },
           refreshing: q.isFetching || refresh.isPending,
+          onRestart: () => { haptic('tap'); restart.mutate() },
+          restarting: restart.isPending,
           loading: q.isLoading,
-          error: refresh.isError ? 'Refresh failed. Try again.' : q.isError ? 'Could not load provider data. Try refreshing.' : null,
+          error: refresh.isError
+            ? `Refresh failed. Try again.${backendHint(refresh.error, q.error)}`
+            : q.isError
+              ? `Could not load provider data. Try refreshing.${backendHint(q.error)}`
+              : null,
         }),
       }),
     ],
@@ -450,92 +561,35 @@ function Chip({ load, visibility }) {
 }
 
 
-function ProviderRow({ p }) {
-  return jsxs('div', {
-    className: 'flex items-center justify-between gap-2 py-1',
-    children: [
-      jsxs('div', {
-        className: 'flex min-w-0 flex-col',
-        children: [
-          jsx('div', { className: 'text-[0.75rem] font-medium', children: p.label }),
-          jsx('div', {
-            className: 'truncate text-[0.625rem] text-(--ui-text-quaternary)',
-            children: !p.ok || p.error ? providerError(p.error) : (p.detail || p.kind),
-          }),
-        ],
-      }),
-      jsx('div', {
-        className: cn(
-          'shrink-0 text-[0.75rem] tabular-nums',
-          !p.ok ? 'text-(--ui-text-quaternary)' : 'text-foreground'
-        ),
-        children: p.ok ? fmt(p.value, p.unit) : '—',
-      }),
-    ],
-  })
-}
-
-function Pane({ load, visibility }) {
+function Pane({ load, visibility, refreshInterval }) {
   const visibleIds = useSyncExternalStore(visibility.subscribe, visibility.getSnapshot)
-  const q = useSummary(load)
-  const qc = useQueryClient()
+  const refreshMinutes = useSyncExternalStore(refreshInterval.subscribe, refreshInterval.getSnapshot)
+  const q = useSummary(load, refreshMinutes)
+  const { refresh, restart } = useProviderActions(load)
   if (q.isLoading) {
     return jsx('div', {
       className: 'p-3 text-[0.75rem] text-(--ui-text-tertiary)',
       children: 'Loading balances…',
     })
   }
-  if (q.isError) {
-    return jsx('div', {
-      className: 'p-3 text-[0.75rem]',
-      children: 'Could not load provider data. Try refreshing from the command palette.',
-    })
-  }
-  const providers = visibleProviders(q.data, visibleIds)
-  return jsx('div', {
-    className: 'flex h-full flex-col gap-1 overflow-auto p-3 text-sm',
-    children: jsxs('div', {
-      children: [
-        jsxs('div', {
-          className: 'mb-1 flex items-center justify-between',
-          children: [
-            jsx('div', {
-              className: 'text-[0.625rem] uppercase tracking-wide text-(--ui-text-quaternary)',
-              children: 'Providers',
-            }),
-            jsx('button', {
-              type: 'button',
-              className: 'text-[0.625rem] text-(--ui-text-tertiary) hover:text-foreground',
-              onClick: () => {
-                load('/refresh', { method: 'POST' })
-                  .then(() => qc.invalidateQueries({ queryKey: QK }))
-                  .catch(() => host.notify({ kind: 'error', message: 'Refresh failed. Try again.' }))
-              },
-              children: 'refresh',
-            }),
-          ],
-        }),
-        ...providers.map(p => jsx(ProviderRow, { p }, p.id)),
-        !visibleIds.length ? jsx('div', {
-          role: 'status',
-          className: 'py-2.5 text-[0.75rem] text-(--ui-text-secondary)',
-          children: 'All providers are hidden. Open the statusbar provider card to show them.',
-        }) : null,
-        jsxs('div', {
-          className: 'mt-2 flex justify-between border-t border-(--ui-stroke-secondary) pt-2',
-          children: [
-            jsx('span', {
-              className: 'text-[0.75rem] text-(--ui-text-tertiary)',
-              children: 'Combined balance',
-            }),
-            jsx('span', {
-              className: 'text-[0.75rem] tabular-nums',
-              children: visibleIds.length ? balanceSummary(providers) : 'No providers selected',
-            }),
-          ],
-        }),
-      ],
-    }),
+  // The pane renders the same card as the statusbar popup; only the container differs.
+  return jsx(ProviderDetails, {
+    variant: 'pane',
+    data: q.data,
+    visibleIds,
+    onVisibilityChange: visibility.setVisible,
+    refreshMinutes,
+    onRefreshMinutesChange: refreshInterval.set,
+    onRefresh: () => { haptic('tap'); refresh.mutate() },
+    refreshing: q.isFetching || refresh.isPending,
+    onRestart: () => { haptic('tap'); restart.mutate() },
+    restarting: restart.isPending,
+    loading: q.isLoading,
+    error: refresh.isError
+      ? `Refresh failed. Try again.${backendHint(refresh.error, q.error)}`
+      : q.isError
+        ? `Could not load provider data. Try refreshing.${backendHint(q.error)}`
+        : null,
   })
 }
 
@@ -547,20 +601,21 @@ export default {
     const load = (path, opts) => ctx.rest(path, opts)
     // Registration scopes shared state to this plugin instance; storage survives reloads.
     const visibility = createProviderVisibility(ctx.storage)
+    const refreshInterval = createRefreshInterval(ctx.storage)
 
     ctx.register({
       id: 'pane',
       area: PANES_AREA,
       title: 'provider balance',
-      data: { placement: 'right', width: '237px' },
-      render: () => jsx(Pane, { load, visibility }),
+      data: { placement: 'right', width: '320px' },
+      render: () => jsx(Pane, { load, visibility, refreshInterval }),
     })
 
     ctx.register({
       id: 'chip',
       area: STATUSBAR_AREAS.right,
       order: 130,
-      render: () => jsx(Chip, { load, visibility }),
+      render: () => jsx(Chip, { load, visibility, refreshInterval }),
     })
 
     ctx.register({
@@ -576,7 +631,7 @@ export default {
               queryClient.invalidateQueries({ queryKey: QK })
               host.notify({ kind: 'info', message: 'Provider balances refreshed' })
             })
-            .catch(() => host.notify({ kind: 'error', message: 'Refresh failed. Try again.' }))
+            .catch(err => host.notify({ kind: 'error', message: `Refresh failed. Try again.${backendHint(err)}` }))
         },
       },
     })

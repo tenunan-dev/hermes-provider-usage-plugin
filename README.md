@@ -4,7 +4,7 @@ Statusbar chip (`Σ $x.xx`) + right pane with a per-provider breakdown, plus a
 ⌘K **Refresh provider balances** command.
 
 Open the statusbar card and use the **Providers** checkboxes to show or hide
-providers. All seven providers are visible by default. The selection applies
+providers. All eight providers are visible by default. The selection applies
 immediately to card rows, usage-window counts, the statusbar headline, and the
 right pane (including combined balances). It is saved in namespaced
 `ctx.storage` as `visibleProviderIds` and survives plugin reloads and app restarts.
@@ -75,6 +75,57 @@ timeouts, unreachable hosts, missing credentials — and never echoes the raw pr
 text. A crashed adapter keeps its own identity (`kind`, `unit`, label) in the summary
 fallback, so a failed usage-only provider is not reported as a balance provider.
 
+## When the card says "Refresh failed"
+
+The Python half only exists once the dashboard has **mounted** it, and mounting
+happens once, at server start (`web_server_dashboard._mount_plugin_api_routes`),
+for plugins listed in that profile's `plugins.enabled` allow-list. A plugin that
+is installed but not enabled mounts nothing, so every call 404s:
+
+```
+GET /api/plugins/provider-balance/summary
+→ 404 {"detail":"No such API endpoint: /api/plugins/provider-balance/summary"}
+```
+
+That reads as "Refresh failed. Try again." and, because the summary query fails
+too, the card renders no rows at all. It is not a credential or network fault.
+
+```bash
+# 1. is the plugin enabled in the profile that serves the app?
+HERMES_HOME=~/.hermes/profiles/coding hermes plugins list | grep provider-balance
+# 2. enable it there (writes plugins.enabled in that profile's config.yaml)
+HERMES_HOME=~/.hermes/profiles/coding hermes plugins enable provider-balance
+# 3. mount is startup-only → restart the backend. Desktop: quit and reopen Hermes.
+```
+
+Confirm the mount without the GUI — the served session token is in the
+dashboard's own HTML:
+
+```bash
+PORT=55437   # lsof -nP -iTCP -sTCP:LISTEN | grep python
+TOK=$(curl -s http://127.0.0.1:$PORT/ | sed -n 's/.*__HERMES_SESSION_TOKEN__="\([^"]*\)".*/\1/p')
+curl -s -H "X-Hermes-Session-Token: $TOK" http://127.0.0.1:$PORT/api/plugins/provider-balance/summary
+```
+
+A healthy backend answers `200` with 8 providers; the mount is also logged at
+startup as `Mounted plugin API routes: /api/plugins/provider-balance/`. Enabling
+the plugin alone does *not* fix a running backend — that is why the card names
+this cause explicitly instead of advising another retry.
+
+### Restart backend
+
+The card's **Restart backend** button re-imports this plugin's `plugin_api.py` in
+place and re-mounts only `/api/plugins/provider-balance/*`, so an edited Python
+half takes effect without restarting the app or losing the session. It is scoped
+to this plugin; if the new source does not compile, the card shows the reason and
+the old routes continue serving.
+
+The button cannot fix a backend that has not mounted this plugin: the `/restart`
+route exists only after the backend starts with this version. The first install
+still needs one full backend start — quit and reopen Hermes. After that, the button
+reloads this plugin's Python in place, without restarting the app or dropping the
+running session.
+
 ## Sharing safely
 
 This repository contains only provider names, endpoint URLs, parsing logic, and
@@ -109,7 +160,8 @@ before sharing the repository; deleting it in a later commit is not sufficient.
 
 - Combined headlines total visible `kind=balance` providers separately by unit
   (USD and credits).
-- Snapshots are cached 120s server-side; the pane polls every 2 min.
+- Snapshots are cached 120s server-side; the card and pane poll every 2, 5 or 10 minutes
+  (chosen in the card's **Refresh** setting, default 2).
 - OpenRouter appears as an error row until a key is configured.
 - OpenCode has no balance API (feature request open upstream), so it reports
   usage windows only.

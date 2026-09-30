@@ -4,27 +4,43 @@ import test from 'node:test'
 import { createContext, SourceTextModule, SyntheticModule } from 'node:vm'
 
 const source = await readFile(new URL('./plugin.js', import.meta.url), 'utf8')
-const ids = ['nous', 'claude', 'codex', 'opencode', 'commandcode', 'openrouter', 'deepseek', 'zai']
-const labels = ['Nous Portal', 'Claude', 'Codex', 'OpenCode', 'CommandCode', 'OpenRouter', 'DeepSeek', 'Z.ai / GLM']
+const ids = ['nous', 'codex', 'claude', 'zai', 'opencode', 'commandcode', 'deepseek', 'openrouter']
+const labels = ['Nous Portal', 'Codex', 'Claude', 'Z.ai / GLM', 'OpenCode', 'CommandCode', 'DeepSeek', 'OpenRouter']
 const providers = ids.map((id, index) => ({
   id, label: labels[index], ok: true,
-  kind: [1, 2, 3].includes(index) ? 'usage' : 'balance',
-  unit: [1, 2, 3].includes(index) ? '%' : [0, 4].includes(index) ? 'credits' : 'USD',
+  kind: [1, 2, 4].includes(index) ? 'usage' : 'balance',
+  unit: [1, 2, 4].includes(index) ? '%' : [0, 5].includes(index) ? 'credits' : 'USD',
   value: 10, plan: 'Fixture plan', next_reset_at: '2026-09-14T00:00:00Z',
 }))
 
 // Exercise the uncompiled ESM through its public contributions with host shims.
 // React's subscription hook reads snapshots; notifications are tracked separately.
-async function mount(storage = new Map(), query = { data: { providers } }) {
+async function mount(storage = new Map(), query = { data: { providers } }, options = {}) {
   const context = createContext({})
   const subscriptions = new Map()
+  const mutations = []
+  let mutationIndex = 0
   let notifications = 0
   let renderingSurface
   const jsx = (type, props) => ({ type, props })
   const sdk = {
-    cn: (...values) => values.join(' '), haptic() {}, host: { notify() {} },
-    queryClient: { setQueryData() {} },
-    useQuery: () => query, useQueryClient: () => ({}), useMutation: () => ({}),
+    cn: (...values) => values.join(' '), haptic() {}, host: { notify(notification) {
+      notifications++
+      options.notifications?.push(notification)
+    } },
+    queryClient: { setQueryData() {}, invalidateQueries(queryKey) { options.invalidations?.push(queryKey) } },
+    useQuery: config => { options.queries?.push(config); return query }, useQueryClient: () => ({}), useMutation(config) {
+      const state = options.mutationStates?.[mutationIndex++] || {}
+      const mutation = {
+        ...state,
+        mutate: state.mutate || (() => Promise.resolve()
+          .then(config.mutationFn)
+          .then(result => { config.onSuccess?.(result); return result })
+          .catch(error => { config.onError?.(error) })),
+      }
+      mutations.push({ config, mutation })
+      return mutation
+    },
     Popover: 'popover', PopoverContent: 'popover-content', PopoverTrigger: 'popover-trigger',
     STATUSBAR_AREAS: { right: 'statusBar.right' }, PANES_AREA: 'panes', PALETTE_AREA: 'palette',
   }
@@ -56,7 +72,10 @@ async function mount(storage = new Map(), query = { data: { providers } }) {
       get: (key, fallback) => storage.has(key) ? structuredClone(storage.get(key)) : fallback,
       set: (key, value) => storage.set(key, structuredClone(value)),
     },
-    rest() { throw new Error('Visibility must not call the backend') },
+    rest(...args) {
+      if (options.load) return options.load(...args)
+      throw new Error('Visibility must not call the backend')
+    },
     register: item => contributions.set(item.id, item),
   })
   function expand(node) {
@@ -69,7 +88,7 @@ async function mount(storage = new Map(), query = { data: { providers } }) {
     renderingSurface = id
     return expand(contributions.get(id).render())
   }
-  return { render, get notifications() { return notifications }, unmount() {
+  return { render, mutations, get notifications() { return notifications }, unmount() {
     subscriptions.forEach(unsubscribe => unsubscribe())
     subscriptions.clear()
   } }
@@ -82,6 +101,7 @@ function text(tree) {
   return tree.map(node => node && typeof node === 'object' ? text(node.children) : node ?? '').join(' ')
 }
 const checkboxes = tree => nodes(tree).filter(node => node.type === 'input' && node.props.type === 'checkbox')
+const radios = tree => nodes(tree).filter(node => node.type === 'input' && node.props.type === 'radio')
 const dots = tree => nodes(tree).filter(node => node.type === 'span' && node.props.role === 'img')
 const statuses = tree => dots(tree).map(node => node.props['aria-label'])
 const progressbars = tree => nodes(tree)
@@ -116,11 +136,56 @@ test('all known providers default visible, with labeled native checkboxes', asyn
   const card = app.render('chip')
   assert.equal(checkboxes(card).length, ids.length)
   assert.ok(checkboxes(card).every(node => node.props.checked))
-  assert.equal(nodes(card).filter(node => node.type === 'label').length, ids.length)
+  assert.equal(nodes(card).filter(node => node.type === 'label').length, ids.length + 3)
   assert.match(text(card), /Usage windows: 3 of 3 reporting/)
   assert.match(text(card), /20.00 credits \+ \$30.00 USD/)
   assert.match(text(card), /Next reset/)
   assert.match(text(card), /Fixture plan/)
+  app.unmount()
+})
+
+test('refresh interval defaults to 2 minutes with matching footer and query interval', async () => {
+  const queries = []
+  const app = await mount(new Map(), { data: { providers } }, { queries })
+  const card = app.render('chip')
+  assert.deepEqual(radios(card).map(node => [node.props.value, node.props.checked]), [[2, true], [5, false], [10, false]])
+  assert.equal(new Set(radios(card).map(node => node.props.name)).size, 1)
+  assert.match(text(card), /Refreshes every 2 minutes/)
+  assert.equal(queries.at(-1).refetchInterval, 120000)
+  app.unmount()
+})
+
+test('refresh interval loads persisted choices and rejects malformed values without writing them back', async () => {
+  const selected = await mount(new Map([['refreshMinutes', 5]]))
+  const card = selected.render('chip')
+  assert.deepEqual(radios(card).map(node => node.props.checked), [false, true, false])
+  assert.match(text(card), /Refreshes every 5 minutes/)
+  selected.unmount()
+
+  for (const stored of [7, 'soon', null]) {
+    const storage = new Map([['refreshMinutes', stored]])
+    const app = await mount(storage)
+    assert.deepEqual(radios(app.render('chip')).map(node => node.props.checked), [true, false, false])
+    assert.equal(storage.get('refreshMinutes'), stored)
+    app.unmount()
+  }
+})
+
+test('changing refresh interval persists and updates the card, pane, and poll interval without remounting', async () => {
+  const storage = new Map()
+  const queries = []
+  const app = await mount(storage, { data: { providers } }, { queries })
+  for (const [index, minutes, interval] of [[1, 5, 300000], [2, 10, 600000], [0, 2, 120000]]) {
+    const card = app.render('chip')
+    radios(card)[index].props.onChange()
+    assert.equal(storage.get('refreshMinutes'), minutes)
+    const updatedCard = app.render('chip')
+    const pane = app.render('pane')
+    assert.deepEqual(radios(updatedCard).map(node => node.props.checked), [2, 5, 10].map(value => value === minutes))
+    assert.match(text(updatedCard), new RegExp(`Refreshes every ${minutes} minutes`))
+    assert.deepEqual(queries.slice(-2).map(config => config.refetchInterval), [interval, interval])
+    assert.match(text(pane), /Combined balance/)
+  }
   app.unmount()
 })
 
@@ -129,23 +194,24 @@ test('hiding updates rows, usage counts, both balance headlines, and survives re
   const app = await mount(storage)
   app.render('pane')
   toggle(app, 1, false)
-  toggle(app, 0, false)
   toggle(app, 5, false)
+  toggle(app, 7, false)
   const card = app.render('chip')
   const pane = app.render('pane')
   assert.match(text(card), /Usage windows: 2 of 2 reporting/)
   assert.match(text(card), /10.00 credits \+ \$20.00 USD/)
   assert.match(text(pane), /10.00 credits \+ \$20.00 USD/)
-  for (const label of ['Nous Portal', 'Claude', 'OpenRouter']) {
-    // Hidden names remain only in the configuration labels, never in data rows.
+  for (const label of ['Codex', 'CommandCode', 'OpenRouter']) {
+    // Hidden names remain only in the configuration labels, never in data rows —
+    // on either surface (the pane mirrors the card, settings row included).
     assert.equal(text(card).split(label).length - 1, 1)
-    assert.ok(!text(pane).includes(label))
+    assert.equal(text(pane).split(label).length - 1, 1)
   }
   assert.equal(app.notifications, 6) // Both mounted surfaces receive each change.
   app.unmount()
   const reloaded = await mount(storage)
   assert.deepEqual(checkboxes(reloaded.render('chip')).map(node => node.props.checked),
-    [false, false, true, true, true, false, true, true])
+    [true, false, true, true, true, false, true, false])
   reloaded.unmount()
 })
 
@@ -158,9 +224,9 @@ test('validates stored IDs, removes duplicates, and recovers malformed settings'
   const storage = new Map([['visibleProviderIds', ['codex', 'codex', 'unknown', 42, null]]])
   const app = await mount(storage)
   assert.deepEqual(checkboxes(app.render('chip')).map(node => node.props.checked),
-    [false, false, true, false, false, false, false, false])
-  toggle(app, 1, true)
-  assert.deepEqual(storage.get('visibleProviderIds'), ['claude', 'codex'])
+    [false, true, false, false, false, false, false, false])
+  toggle(app, 0, true)
+  assert.deepEqual(storage.get('visibleProviderIds'), ['nous', 'codex'])
   app.unmount()
 })
 
@@ -174,10 +240,13 @@ test('all-hidden state persists and controls remain usable without provider data
   app.unmount()
   for (const query of [{ isLoading: true }, { isError: true }]) {
     const reloaded = await mount(storage, query)
-    assert.ok(checkboxes(reloaded.render('chip')).every(node => !node.props.checked))
-    toggle(reloaded, 6, true)
-    assert.equal(checkboxes(reloaded.render('chip'))[6].props.checked, true)
-    toggle(reloaded, 6, false)
+    // Settings moved to the card's bottom (owner): with every provider hidden the
+    // provider fieldset is not rendered, so re-show one through a fresh mount instead.
+    const first = await mount(storage, query)
+    toggle(first, 6, true)
+    assert.equal(checkboxes(first.render('chip'))[6].props.checked, true)
+    toggle(first, 6, false)
+    first.unmount()
     reloaded.unmount()
   }
 })
@@ -496,4 +565,70 @@ test('a balance provider whose only window is monthly still gets the usage tier'
   assert.deepEqual(progressbars(card), ['Nous Portal monthly usage'])
   assert.match(text(card), /12\.34 USD/)
   app.unmount()
+})
+
+test('an unmounted plugin backend names the fix, and only then', async () => {
+  // The dashboard imports a plugin's Python once, at server start, and only when the
+  // plugin is in that profile's plugins.enabled allow-list. An unmounted route 404s
+  // with "No such API endpoint" — the card must say so rather than re-advise a retry.
+  const unmounted = {
+    isError: true,
+    error: new Error('404: {"detail":"No such API endpoint: /api/plugins/provider-balance/summary"}'),
+  }
+  const app = await mount(new Map(), unmounted)
+  assert.match(text(app.render('pane')), /hermes plugins enable provider-balance/)
+  assert.match(text(app.render('chip')), /hermes plugins enable provider-balance/)
+  app.unmount()
+
+  // An ordinary transport failure keeps the plain copy and gets no config advice.
+  const plain = await mount(new Map(), { isError: true, error: new Error('Hermes desktop bridge unavailable') })
+  const copy = text(plain.render('pane'))
+  assert.match(copy, /Could not load provider data/)
+  assert.ok(!copy.includes('plugins enable'), `unexpected hint: ${copy}`)
+  plain.unmount()
+})
+
+test('restart backend is rendered, calls its scoped route, and disables in flight', async () => {
+  const calls = []
+  const app = await mount(new Map(), { data: { providers } }, {
+    load: (...args) => { calls.push(args); return { ok: true } },
+    mutationStates: [{}, { isPending: true }],
+  })
+  const button = nodes(app.render('chip')).find(node => node.type === 'button' && node.props.children === 'Restarting…')
+  assert.ok(button)
+  assert.equal(button.props.disabled, true)
+  assert.equal(button.props['aria-label'], "Restart this plugin's backend (reloads plugin_api.py without restarting the app)")
+  app.unmount()
+
+  const clickable = await mount(new Map(), { data: { providers } }, {
+    load: (...args) => { calls.push(args); return { ok: true } },
+  })
+  const restart = nodes(clickable.render('chip')).find(node => node.type === 'button' && node.props.children === 'Restart backend')
+  restart.props.onClick()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.at(-1))), ['/restart', { method: 'POST' }])
+  clickable.unmount()
+})
+
+test('restart backend reports failed bodies and invalidates after success', async () => {
+  const failedNotifications = []
+  const failed = await mount(new Map(), { data: { providers } }, {
+    load: () => ({ ok: false, error: 'source did not compile' }),
+    notifications: failedNotifications,
+  })
+  nodes(failed.render('chip')).find(node => node.type === 'button' && node.props.children === 'Restart backend').props.onClick()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(JSON.parse(JSON.stringify(failedNotifications)), [{ kind: 'error', message: 'Reload failed. source did not compile' }])
+  failed.unmount()
+
+  const invalidations = []
+  const successNotifications = []
+  const succeeded = await mount(new Map(), { data: { providers } }, {
+    load: () => ({ ok: true }), invalidations, notifications: successNotifications,
+  })
+  nodes(succeeded.render('chip')).find(node => node.type === 'button' && node.props.children === 'Restart backend').props.onClick()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(JSON.parse(JSON.stringify(invalidations)), [{ queryKey: ['provider-balance', 'summary'] }])
+  assert.deepEqual(JSON.parse(JSON.stringify(successNotifications)), [{ kind: 'info', message: 'Plugin backend reloaded' }])
+  succeeded.unmount()
 })

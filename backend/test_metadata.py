@@ -249,6 +249,61 @@ class MetadataTests(unittest.TestCase):
         self.assertIn("Funded (PAYG)", result["detail"])
         self.assertEqual(result["plan"], pb.ZAI_NO_PLAN)
 
+    def test_zai_credit_limit_windows(self):
+        """Z.ai renamed the plan windows' type to CREDIT_LIMIT; the live payload must
+        still publish both windows, and a payload carrying neither type is unavailable."""
+        live = {"code": 200, "msg": "Operation successful", "success": True,
+                "data": {"level": "lite", "limits": [
+                    {"type": "CREDIT_LIMIT", "unit": 3, "number": 5, "usage": 2000,
+                     "currentValue": 24, "remaining": 1975, "percentage": 1,
+                     "nextResetTime": 1790440922711},
+                    {"type": "CREDIT_LIMIT", "unit": 6, "number": 1, "usage": 10000,
+                     "currentValue": 24, "remaining": 9975, "percentage": 1,
+                     "nextResetTime": 1791026883984}]}}
+        with patch.object(pb, "_get", return_value=live), patch.object(pb, "_post") as post:
+            result = pb.ADAPTERS["zai"]()
+        post.assert_not_called()
+        self.assertTrue(result["ok"])
+        self.assertIsNone(result["value"])
+        self.assertEqual(result["kind"], "balance")
+        self.assertEqual(result["plan"], "GLM Coding Plan")
+        self.assertEqual(result["primary_usage_percent"], 1.0)
+        self.assertEqual(result["weekly_usage_percent"], 1.0)
+        self.assertEqual(result["next_reset_at"], "2026-09-26T16:42:02.711000Z")
+        self.assertEqual(result["weekly_reset_at"], "2026-10-03T11:28:03.984000Z")
+
+        unrelated = {"code": 200, "success": True, "data": {"limits": [
+            {"type": "CONCURRENCY_LIMIT", "unit": 3, "percentage": 12}]}}
+        with patch.object(pb, "_get", return_value=unrelated):
+            pb._cache.clear()
+            result = pb.ADAPTERS["zai"]()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "provider data unavailable")
+
+    def test_zai_conflicting_window_types_publish_no_number(self):
+        """One unit reported under both accepted types is ambiguous: that window is published as
+        absent instead of letting list order decide which percentage the card shows."""
+        both = {"code": 200, "success": True, "data": {"limits": [
+            {"type": "TOKENS_LIMIT", "unit": 3, "percentage": 40, "nextResetTime": 1790440922711},
+            {"type": "CREDIT_LIMIT", "unit": 3, "percentage": 1, "nextResetTime": 1790440922711},
+            {"type": "CREDIT_LIMIT", "unit": 6, "percentage": 3, "nextResetTime": 1791026883984}]}}
+        with patch.object(pb, "_get", return_value=both):
+            pb._cache.clear()
+            result = pb.ADAPTERS["zai"]()
+        self.assertTrue(result["ok"])
+        self.assertIsNone(result["primary_usage_percent"])
+        self.assertIsNone(result["next_reset_at"])
+        self.assertEqual(result["weekly_usage_percent"], 3.0)
+
+        only_conflict = {"code": 200, "success": True, "data": {"limits": [
+            {"type": "TOKENS_LIMIT", "unit": 3, "percentage": 40, "nextResetTime": 1790440922711},
+            {"type": "CREDIT_LIMIT", "unit": 3, "percentage": 1, "nextResetTime": 1790440922711}]}}
+        with patch.object(pb, "_get", return_value=only_conflict):
+            pb._cache.clear()
+            result = pb.ADAPTERS["zai"]()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "provider data unavailable")
+
     def test_refresh_preserves_the_payg_probe_cache(self):
         no_plan = {"code": 500, "success": False, "msg": "当前用户不存在coding plan"}
         calls = 0
