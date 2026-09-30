@@ -28,6 +28,7 @@ const PROVIDERS = [
   { id: 'commandcode', label: 'CommandCode' },
   { id: 'deepseek', label: 'DeepSeek' },
   { id: 'openrouter', label: 'OpenRouter' },
+  { id: 'ilmu', label: 'ILMU' },
 ]
 const PROVIDER_IDS = PROVIDERS.map(p => p.id)
 // 'No such API endpoint' is the dashboard's 404 for an unmounted plugin route:
@@ -152,12 +153,16 @@ function fmt(v, unit) {
   if (v === null || v === undefined) return '—'
   if (unit === '%') return `${Math.round(v)}%`
   if (unit === 'credits') return `${Number(v).toFixed(2)}cr`
+  if (unit === 'MYR') return formatMoney(v, 'MYR')
   return formatMoney(v)
 }
 
-function formatMoney(v) {
+// '$' attaches straight to its amount; the ringgit prefix reads as a word, so it
+// takes a space (RM 13.06).
+function formatMoney(v, currency = 'USD') {
+  const symbol = currency === 'MYR' ? 'RM ' : '$'
   const amount = Number(v)
-  return amount < 0 ? `-$${Math.abs(amount).toFixed(2)}` : `$${amount.toFixed(2)}`
+  return amount < 0 ? `-${symbol}${Math.abs(amount).toFixed(2)}` : `${symbol}${amount.toFixed(2)}`
 }
 
 function useSummary(load, minutes) {
@@ -172,11 +177,18 @@ function displayValue(p) {
   if (!p.ok || p.error) return `Unavailable${p.unit ? ` · ${p.unit}` : ''}`
   // The provider answered but publishes no headline number: an unbounded account has a
   // name, a missing window does not (the bars under the row carry those percentages).
+  // ILMU can only reach this '—' when the provider published neither its wallet nor a
+  // live plan percentage (the backend swaps in the percentage when the wallet route
+  // fails), so it is a real absence, not a broken row: the subscription detail and
+  // metadata beneath still tell the story.
   if (!Number.isFinite(p.value)) return p.unlimited ? 'Unlimited'
     : p.kind === 'balance' && typeof p.detail === 'string' && p.detail.trim() ? p.detail : '—'
   if (p.unit === '%') return `${Math.round(p.value)}% used`
   if (p.unit === 'credits') return `${Number(p.value).toFixed(2)} credits`
   if (p.unit === 'USD') return `${formatMoney(p.value)} USD`
+  // ILMU's wallet publishes in ringgit; the RM prefix names its currency, so unlike
+  // the ambiguous $ it needs no unit suffix.
+  if (p.unit === 'MYR') return formatMoney(p.value, 'MYR')
   return `${p.value} ${p.unit || ''}`.trim()
 }
 
@@ -301,6 +313,11 @@ function UsageBar({ provider, label, value }) {
 // the card useless for telling a rate limit from a revoked key.
 function providerError(error) {
   const message = String(error || '')
+  // ILMU authenticates with a pasted console cookie, not an OAuth flow: both the
+  // missing and the expired case must name that fix, which "sign in again" cannot.
+  if (/console session cookie|ilmu_session|re-paste the cookie/i.test(message)) {
+    return 'Sign in at console.ilmu.ai, copy the `ilmu_session` cookie into HERMES_CUSTOM_ILMU_COOKIE, then refresh.'
+  }
   if (/expired|HTTP 401/i.test(message)) return 'Session expired. Sign in to the provider again, then refresh.'
   if (/HTTP 403/i.test(message)) {
     return 'The provider refused this request (403). Check the account plan or sign-in, then refresh.'
@@ -343,13 +360,15 @@ function balanceSummary(providers) {
 }
 
 function ProviderDetailRow({ p }) {
-  const percent = usagePercent(p)
   const status = providerStatus(p)
   const failed = !p.ok || p.error
   const value = displayValue(p)
   const showDetail = p.primary_usage_percent === undefined
     || (p.kind === 'balance' && !p.plan && !p.renewal_at)
     || (p.id === 'opencode' && /monthly/.test(p.detail || ''))
+    // A usage row with no 5-hour or weekly window (ILMU's cycle is monthly-only)
+    // still has a story: its detail is the tokens-left line, not a duplicate bar.
+    || (p.kind === 'usage' && !Number.isFinite(p.primary_usage_percent) && !Number.isFinite(p.weekly_usage_percent))
   return jsxs('div', {
     className: 'flex flex-col gap-1.5 border-b border-(--ui-stroke-tertiary) py-2.5 last:border-b-0',
     children: [
@@ -376,7 +395,10 @@ function ProviderDetailRow({ p }) {
           }),
         ],
       }),
-      jsx(UsageBar, { provider: p.label, label: '5-hour', value: percent }),
+      // The 5-hour bar must draw only from a published 5-hour window: a provider
+      // whose sole window is monthly (ILMU's 30-day token cycle) must not have that
+      // figure relabelled as 5-hour. UsageBar renders nothing for non-finite values.
+      jsx(UsageBar, { provider: p.label, label: '5-hour', value: failed ? null : p.primary_usage_percent }),
       jsx(UsageBar, { provider: p.label, label: 'Weekly', value: failed ? null : p.weekly_usage_percent }),
       jsx(UsageBar, { provider: p.label, label: 'Monthly', value: failed ? null : p.monthly_usage_percent }),
       failed ? jsx('div', {

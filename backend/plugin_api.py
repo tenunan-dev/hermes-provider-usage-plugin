@@ -175,6 +175,8 @@ _SAFE_REASONS = (
     "no ~/.codex/auth.json",
     "no ~/.commandcode/auth.json",
     "token expired — run `claude` once to refresh",
+    "no console session cookie",
+    "console session expired - re-paste the cookie",
 )
 _SAFE_HTTP = re.compile("^provider request failed [(]HTTP [0-9][0-9][0-9][)]$")
 
@@ -900,6 +902,135 @@ def commandcode() -> dict:
                    limit_reached=wl.get("exceeded") is True or hit(five) or hit(weekly))
 
 
+ILMU_BASE = "https://console.ilmu.ai"
+ILMU_COOKIE_NAME = "ilmu_session"
+
+
+def _tokens(value: Any) -> str:
+    """Compact display form for token counts: '?' when absent, M/k units otherwise.
+
+    ILMU grants run to tens of millions of tokens, so a raw figure would dominate
+    the detail line; one decimal is enough at that scale, and a whole ".0" beside
+    it is noise (50M, not 50.0M).
+    """
+    number = _number(value)
+    if number is None:
+        return "?"
+    if number >= 1e6:
+        return f"{number / 1e6:.1f}".removesuffix(".0") + "M"
+    if number >= 1e3:
+        return f"{number / 1e3:.0f}k"
+    return f"{number:.0f}"
+
+
+def ilmu() -> dict:
+    """ILMU (YTL AI Labs) plan tokens via the Console API (verified live).
+
+    The console speaks session cookie, not API key: every route answers 401 for a
+    bare `sk-` key, so the pasted `ilmu_session` value is the only usable
+    credential. The row's headline is the PAYG wallet (MYR) with the subscription
+    beneath it. The plan is a ~30-day token cycle — monthly is the only window
+    this provider has, so no primary/weekly percentage is published (the card's
+    shortest bar is hardcoded "5-hour", and monthly data must never wear that
+    label).
+    """
+    cookie = _key("HERMES_CUSTOM_ILMU_COOKIE", "ILMU_CONSOLE_COOKIE")
+    if not cookie:
+        return _result("ilmu", "ILMU", "usage", None, "%", error="no console session cookie")
+    # The stored value is the cookie's bare value; a full Cookie header also works.
+    headers = {"Cookie": cookie if "=" in cookie else f"{ILMU_COOKIE_NAME}={cookie}",
+               "Accept": "application/json"}
+
+    def sample() -> dict:
+        """Both routes under one cache entry, each failure local to its own key —
+        a failed wallet route must never cost the subscription beneath it."""
+        def one(path: str) -> dict:
+            try:
+                return {"ok": True, "data": _get(ILMU_BASE + path, headers)}
+            except Exception as e:  # noqa: BLE001 - never echo an exception payload
+                error = _safe_error(e)
+                # 401/403 is the cookie speaking: it expired, and the fix (re-paste)
+                # is something the generic transport text cannot say.
+                if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403):
+                    error = "console session expired - re-paste the cookie"
+                return {"ok": False, "error": error}
+        return {"subscription": one("/api/subscriptions/current"),
+                "payg": one("/api/payg/balance")}
+
+    outcome = _dict(_cached("ilmu", sample))
+    sub = _dict(outcome.get("subscription"))
+    if sub.get("ok") is not True:
+        # Prefer the subscription route's own failure; fall back to a bundle-level
+        # one (the whole sample failing), so no authored reason is lost either way.
+        return _result("ilmu", "ILMU", "usage", None, "%",
+                       error=_unavailable(sub, _unavailable(outcome)))
+    data = _dict(_dict(sub.get("data")).get("data"))
+    subs = [s for s in (data.get("subscriptions") or []) if isinstance(s, dict)]
+    if not subs:
+        return _result("ilmu", "ILMU", "usage", None, "%", error="provider data unavailable")
+    # The active entry is the live grant; a trailing cancelled or expired entry must
+    # not mask it. The top-level tokensUsed is dead weight (observed 0 while the
+    # entry below reported 24.4M used), so only the entry's own numbers are read.
+    active = next((s for s in subs if s.get("status") == "active"), subs[0])
+    grant = _number(active.get("seatTokensGranted"))
+    if grant is None:
+        grant = _number(active.get("tokenGrant"))
+    if grant is None:
+        grant = _number(data.get("tokenLimit"))
+    left = _number(active.get("tokensRemaining"))
+    if left is None:
+        left = _number(data.get("tokenBalance"))
+    used = _number(active.get("tokensUsed"))
+    # Top-up packs extend the same pool, so their grant and remainder fold into the
+    # period figures; a missing pack field reads as 0.
+    if left is not None:
+        left += _number(active.get("packTokensRemaining")) or 0
+    if grant is not None:
+        grant += _number(active.get("packTokensGranted")) or 0
+    if grant is None and left is not None and used is not None:
+        grant = used + left
+    period_end = active.get("currentPeriodEnd") or data.get("currentPeriodEnd")
+    # A percentage only while the period is live: once it has ended, the figures may
+    # already belong to the next period, and a dead period's gauge must not render.
+    live = _future(period_end)
+    pct = None
+    if active.get("status") == "active" and live and grant is not None and grant > 0 \
+            and left is not None:
+        pct = round(max(0.0, min(100.0, (grant - left) / grant * 100)), 1)
+    period_end_iso = _iso_date(period_end)
+    parts: list[str] = []
+    if left is not None and grant is not None:
+        parts.append(f"{_tokens(left)} of {_tokens(grant)} tokens left")
+    if pct is not None:
+        if period_end_iso:
+            parts.append(f"resets {period_end_iso[:10]}")
+    elif active.get("status") == "active" and period_end_iso and not live:
+        # Say why there is no gauge: the period ended, which a bare absence cannot.
+        parts.append("plan period ended")
+    cancelled_at = active.get("cancelledAt") or data.get("cancelledAt")
+    if cancelled_at and active.get("autoRenew", data.get("autoRenew")) is not True:
+        parts.append("plan cancelled (no auto-renew)")
+    plan = (active.get("planName") or active.get("planId")
+            or data.get("planName") or data.get("planId"))
+    # The PAYG wallet is the headline and the subscription the detail beneath it, so
+    # the credit no longer rides in the detail string (repeating the headline would be
+    # noise). Money fields arrive as strings; `_number` parses them.
+    payg = _dict(outcome.get("payg"))
+    credit = None
+    if payg.get("ok") is True:
+        credit = _number(_dict(_dict(payg.get("data")).get("data")).get("available_myr"))
+    # Wallet unreadable → the headline falls back to the plan percentage, a number the
+    # provider really published: no invented 0.00 credit, no bare — while one exists.
+    # A wallet that answers 0.00 is genuinely empty and keeps 0 as the headline.
+    # kind stays "usage" (the subscription window), so the MYR figure never enters the
+    # USD-only combined_balance.
+    value, unit = (credit, "MYR") if credit is not None else (pct, "%")
+    return _result("ilmu", "ILMU", "usage", value, unit, " · ".join(parts),
+                   plan=plan, renewal_at=period_end, monthly_reset_at=period_end,
+                   monthly_usage_percent=pct,
+                   limit_reached=pct is not None and left is not None and left <= 0)
+
+
 ADAPTERS = {
     "nous": nous,
     "claude": claude,
@@ -909,17 +1040,19 @@ ADAPTERS = {
     "commandcode": commandcode,
     "deepseek": deepseek,
     "zai": zai,
+    "ilmu": ilmu,
 }
 
-ORDER = ["nous", "codex", "claude", "zai", "opencode", "commandcode", "deepseek", "openrouter"]
+ORDER = ["nous", "codex", "claude", "zai", "opencode", "commandcode", "deepseek", "openrouter", "ilmu"]
 
 # Fallback identity for a crash inside an adapter: a crashed usage-only provider must
 # not advertise itself as a balance provider (that would invent a phantom balance in
 # the combined headline and in the UI's balance-provider test).
 KINDS = {"nous": "balance", "commandcode": "balance", "openrouter": "balance", "deepseek": "balance", "zai": "balance",
-         "claude": "usage", "codex": "usage", "opencode": "usage"}
+         "claude": "usage", "codex": "usage", "opencode": "usage", "ilmu": "usage"}
 LABELS = {"nous": "Nous Portal", "claude": "Claude", "codex": "Codex", "opencode": "OpenCode",
-          "commandcode": "CommandCode", "openrouter": "OpenRouter", "deepseek": "DeepSeek", "zai": "Z.ai / GLM"}
+          "commandcode": "CommandCode", "openrouter": "OpenRouter", "deepseek": "DeepSeek", "zai": "Z.ai / GLM",
+          "ilmu": "ILMU"}
 
 
 @router.get("/summary")

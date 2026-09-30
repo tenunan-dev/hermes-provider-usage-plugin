@@ -4,7 +4,7 @@ Statusbar chip (`Σ $x.xx`) + right pane with a per-provider breakdown, plus a
 ⌘K **Refresh provider balances** command.
 
 Open the statusbar card and use the **Providers** checkboxes to show or hide
-providers. All eight providers are visible by default. The selection applies
+providers. All nine providers are visible by default. The selection applies
 immediately to card rows, usage-window counts, the statusbar headline, and the
 right pane (including combined balances). It is saved in namespaced
 `ctx.storage` as `visibleProviderIds` and survives plugin reloads and app restarts.
@@ -59,10 +59,30 @@ gateway does and exercises real HTTP against live provider APIs.
 | CommandCode | `GET https://api.commandcode.ai/alpha/billing/credits` | `~/.commandcode/auth.json` → `apiKey` | host is `api.commandcode.ai`, not `commandcode.ai`; add `User-Agent: cli` + `x-command-code-version`; `credits` + `windowLimits` |
 | OpenRouter | `GET https://openrouter.ai/api/v1/key` | `OPENROUTER_API_KEY` | per-key limit/usage; `/credits` needs a management key |
 | DeepSeek | `GET https://api.deepseek.com/user/balance` | `DEEPSEEK_API_KEY` | amounts are strings |
+| ILMU | `GET https://console.ilmu.ai/api/subscriptions/current` + `GET /api/payg/balance` | `HERMES_CUSTOM_ILMU_COOKIE` (console cookie) | the PAYG credit (RM) is the row's headline with the plan tokens as the monthly subscription beneath it; every route answers 401 for a bare `sk-` key, so the pasted `ilmu_session` cookie is the only usable credential — see below |
 
 Credential lookup searches the profile home **and** `~/.hermes` for both `.env`
 and `auth.json` (via `hermes_constants.get_hermes_home()`), so keys resolve
 under both the default and named profiles.
+
+### ILMU console cookie
+
+The ILMU console speaks session cookie, not API key, so the pasted cookie is the
+credential: sign in at `console.ilmu.ai`, open DevTools → Application → Cookies,
+copy the `ilmu_session` value, and paste the bare value (no `Cookie:` prefix)
+into `HERMES_CUSTOM_ILMU_COOKIE` in `.env`. The cookie is session-scoped and
+short-lived (observed ~7 days). An expired cookie is reported as exactly
+"console session expired - re-paste the cookie" instead of a generic credential
+error, so the card can name the fix. A rotated value is picked up on the next
+refresh without a backend restart — the `.env` files are re-read whenever they
+change on disk.
+
+The ILMU row leads with the PAYG credit (`RM x.xx`) and carries the plan
+subscription beneath it: the monthly token bar, the plan row, and the
+tokens-left line. If the wallet route fails while the subscription answers, the
+headline falls back to the plan's monthly percentage rather than inventing a
+credit figure — and an empty wallet publishes `RM 0.00`, which is a real
+reading, not an absent one.
 
 ## Failure reporting
 
@@ -107,7 +127,7 @@ TOK=$(curl -s http://127.0.0.1:$PORT/ | sed -n 's/.*__HERMES_SESSION_TOKEN__="\(
 curl -s -H "X-Hermes-Session-Token: $TOK" http://127.0.0.1:$PORT/api/plugins/provider-balance/summary
 ```
 
-A healthy backend answers `200` with 8 providers; the mount is also logged at
+A healthy backend answers `200` with 9 providers; the mount is also logged at
 startup as `Mounted plugin API routes: /api/plugins/provider-balance/`. Enabling
 the plugin alone does *not* fix a running backend — that is why the card names
 this cause explicitly instead of advising another retry.

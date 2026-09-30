@@ -4,14 +4,18 @@ import test from 'node:test'
 import { createContext, SourceTextModule, SyntheticModule } from 'node:vm'
 
 const source = await readFile(new URL('./plugin.js', import.meta.url), 'utf8')
-const ids = ['nous', 'codex', 'claude', 'zai', 'opencode', 'commandcode', 'deepseek', 'openrouter']
-const labels = ['Nous Portal', 'Codex', 'Claude', 'Z.ai / GLM', 'OpenCode', 'CommandCode', 'DeepSeek', 'OpenRouter']
+const ids = ['nous', 'codex', 'claude', 'zai', 'opencode', 'commandcode', 'deepseek', 'openrouter', 'ilmu']
+const labels = ['Nous Portal', 'Codex', 'Claude', 'Z.ai / GLM', 'OpenCode', 'CommandCode', 'DeepSeek', 'OpenRouter', 'ILMU']
 const providers = ids.map((id, index) => ({
   id, label: labels[index], ok: true,
-  kind: [1, 2, 4].includes(index) ? 'usage' : 'balance',
-  unit: [1, 2, 4].includes(index) ? '%' : [0, 5].includes(index) ? 'credits' : 'USD',
+  kind: [1, 2, 4, 8].includes(index) ? 'usage' : 'balance',
+  unit: [1, 2, 4, 8].includes(index) ? '%' : [0, 5].includes(index) ? 'credits' : 'USD',
   value: 10, plan: 'Fixture plan', next_reset_at: '2026-09-14T00:00:00Z',
 }))
+// ILMU under its contract: the MYR wallet is the headline, the monthly plan cycle the
+// only window beneath it — no primary (5-hour) window is published.
+providers[8] = { ...providers[8], unit: 'MYR', value: 8.25, monthly_usage_percent: 25,
+  monthly_reset_at: '2026-10-12T16:53:13.605255Z' }
 
 // Exercise the uncompiled ESM through its public contributions with host shims.
 // React's subscription hook reads snapshots; notifications are tracked separately.
@@ -137,7 +141,8 @@ test('all known providers default visible, with labeled native checkboxes', asyn
   assert.equal(checkboxes(card).length, ids.length)
   assert.ok(checkboxes(card).every(node => node.props.checked))
   assert.equal(nodes(card).filter(node => node.type === 'label').length, ids.length + 3)
-  assert.match(text(card), /Usage windows: 3 of 3 reporting/)
+  // ILMU publishes no primary window, so three of the four usage rows report one.
+  assert.match(text(card), /Usage windows: 3 of 4 reporting/)
   assert.match(text(card), /20.00 credits \+ \$30.00 USD/)
   assert.match(text(card), /Next reset/)
   assert.match(text(card), /Fixture plan/)
@@ -198,7 +203,8 @@ test('hiding updates rows, usage counts, both balance headlines, and survives re
   toggle(app, 7, false)
   const card = app.render('chip')
   const pane = app.render('pane')
-  assert.match(text(card), /Usage windows: 2 of 2 reporting/)
+  // Claude and OpenCode report a primary window; ILMU's only window is monthly.
+  assert.match(text(card), /Usage windows: 2 of 3 reporting/)
   assert.match(text(card), /10.00 credits \+ \$20.00 USD/)
   assert.match(text(pane), /10.00 credits \+ \$20.00 USD/)
   for (const label of ['Codex', 'CommandCode', 'OpenRouter']) {
@@ -211,7 +217,7 @@ test('hiding updates rows, usage counts, both balance headlines, and survives re
   app.unmount()
   const reloaded = await mount(storage)
   assert.deepEqual(checkboxes(reloaded.render('chip')).map(node => node.props.checked),
-    [true, false, true, true, true, false, true, false])
+    [true, false, true, true, true, false, true, false, true])
   reloaded.unmount()
 })
 
@@ -224,7 +230,7 @@ test('validates stored IDs, removes duplicates, and recovers malformed settings'
   const storage = new Map([['visibleProviderIds', ['codex', 'codex', 'unknown', 42, null]]])
   const app = await mount(storage)
   assert.deepEqual(checkboxes(app.render('chip')).map(node => node.props.checked),
-    [false, true, false, false, false, false, false, false])
+    [false, true, false, false, false, false, false, false, false])
   toggle(app, 0, true)
   assert.deepEqual(storage.get('visibleProviderIds'), ['nous', 'codex'])
   app.unmount()
@@ -429,6 +435,60 @@ test('monthly windows render only where a provider publishes one', async () => {
   assert.ok(rows[4]['Monthly reset'])
   assert.ok(rows[4]['Renews'])
   assert.equal(rows[5]['Monthly reset'], undefined)
+  app.unmount()
+})
+
+test('ILMU leads with the MYR wallet and shows the subscription beneath it', async () => {
+  // Backend contract: value is the PAYG credit in ringgit; the plan cycle is the
+  // monthly window under the headline, with the tokens-left line as detail.
+  const providers = [
+    { id: 'ilmu', label: 'ILMU', ok: true, kind: 'usage', unit: 'MYR', value: 8.25,
+      plan: 'Claw Starter', detail: '37.5M of 50M tokens left · resets 2026-10-12',
+      limit_reached: false, monthly_usage_percent: 25,
+      monthly_reset_at: '2026-10-12', renewal_at: '2026-10-12' },
+  ]
+  const app = await mount(new Map(), { data: { providers } })
+  const card = app.render('chip')
+  // The credit is the headline, in ringgit — never a $ figure.
+  assert.deepEqual(providerFigures(card), ['RM 8.25'])
+  // Monthly is the only bar: neither the 5-hour nor the weekly slot may wear the
+  // plan figure under the wrong label.
+  assert.deepEqual(progressbars(card), ['ILMU monthly usage'])
+  // The subscription parts render beneath the headline.
+  assert.match(text(card), /37\.5M of 50M tokens left · resets 2026-10-12/)
+  const rows = metadataRows(card)
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0]['Plan'], 'Claw Starter')
+  assert.match(rows[0]['Renews'], /Oct 12, 2026/)
+  // Vertical order: credit headline above the monthly bar, subscription parts below.
+  const flat = nodes(card)
+  const at = test => flat.findIndex(node => node && typeof node === 'object' && test(node))
+  const figure = at(node => node.props.className === 'text-[0.75rem] font-medium tabular-nums')
+  const bar = at(node => node.props['aria-label'] === 'ILMU monthly usage')
+  const detail = at(node => Array.isArray(node.children)
+    && node.children.includes('37.5M of 50M tokens left · resets 2026-10-12'))
+  const plan = at(node => node.type === 'dt' && Array.isArray(node.children) && node.children.includes('Plan'))
+  assert.ok(figure < bar && bar < detail && bar < plan, 'credit → monthly bar → subscription')
+  app.unmount()
+})
+
+test('a failed ILMU wallet renders the plan percentage as the headline', async () => {
+  // When the wallet route fails, the backend publishes the plan's monthly percentage
+  // as the headline rather than inventing a credit figure.
+  const providers = [
+    { id: 'ilmu', label: 'ILMU', ok: true, kind: 'usage', unit: '%', value: 25,
+      plan: 'Claw Starter', detail: '37.5M of 50M tokens left · resets 2026-10-12',
+      limit_reached: false, monthly_usage_percent: 25,
+      monthly_reset_at: '2026-10-12', renewal_at: '2026-10-12' },
+  ]
+  const app = await mount(new Map(), { data: { providers } })
+  const card = app.render('chip')
+  assert.deepEqual(providerFigures(card), ['25% used'])
+  // No wallet was read, so no ringgit figure may appear anywhere in the row.
+  assert.ok(!text(card).includes('RM'))
+  // The subscription is still fully rendered beneath the fallback headline.
+  assert.deepEqual(progressbars(card), ['ILMU monthly usage'])
+  assert.match(text(card), /37\.5M of 50M tokens left/)
   app.unmount()
 })
 

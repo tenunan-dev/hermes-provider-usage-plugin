@@ -26,6 +26,39 @@ AUTH = json.dumps({
     "claudeAiOauth": {"accessToken": FIXTURE_VALUE, "subscriptionType": "max"},
 })
 
+ILMU_PERIOD_END = "2026-10-12T16:53:13.605255Z"
+
+
+def ilmu_entry(**overrides):
+    """One ILMU subscriptions[] entry: invented values in the live console shape."""
+    entry = {
+        "planId": "claw-udang", "planSlug": "claw-starter", "planName": "Claw Starter",
+        "status": "active", "tokenGrant": 50_000_000, "seatTokensGranted": 50_000_000,
+        "tokensUsed": 12_500_000, "tokensRemaining": 37_500_000,
+        "packTokensGranted": 0, "packTokensRemaining": 0,
+        "currentPeriodStart": "2026-09-12T16:53:13.605255Z",
+        "currentPeriodEnd": ILMU_PERIOD_END, "cancelledAt": None, "autoRenew": True,
+    }
+    entry.update(overrides)
+    return entry
+
+
+# Lets ilmu_envelope tell "argument omitted" (the funded default wallet) apart
+# from an explicit payg=None (that route failed).
+_DEFAULT_PAYG = object()
+
+
+def ilmu_envelope(entries, payg=_DEFAULT_PAYG):
+    """The two-route cache envelope the ilmu adapter samples: the subscription
+    route plus the PAYG wallet route (payg=None = that route failed; omitted =
+    the funded default wallet)."""
+    return {"subscription": {"data": {
+        "planName": "Claw Starter", "status": "active", "currentPeriodEnd": ILMU_PERIOD_END,
+        # The top-level tokensUsed is the dead field the adapter must never read.
+        "tokenLimit": 50_000_000, "tokenBalance": 37_500_000, "tokensUsed": 0,
+        "subscriptions": entries}},
+        "payg": {"data": {"available_myr": "8.25"}} if payg is _DEFAULT_PAYG else payg}
+
 
 class MetadataTests(unittest.TestCase):
     def setUp(self):
@@ -49,6 +82,18 @@ class MetadataTests(unittest.TestCase):
                       "data": payload}
         elif provider == "opencode":
             cached = {"ok": True, "payload": payload}
+        elif provider == "ilmu":
+            # ILMU samples two console routes under one cache entry; a None route is
+            # one the test wants failed, and a bare payload feeds both routes.
+            if isinstance(payload, dict) and ("subscription" in payload or "payg" in payload):
+                routes = payload
+            else:
+                routes = {"subscription": payload, "payg": payload}
+
+            def route(entry):
+                return ({"ok": True, "data": entry} if entry is not None
+                        else {"ok": False, "error": "provider unreachable"})
+            cached = {name: route(routes.get(name)) for name in ("subscription", "payg")}
         else:
             cached = payload
         with patch.object(pb, "_cached", return_value=cached):
@@ -429,6 +474,153 @@ class MetadataTests(unittest.TestCase):
         self.assertIsNone(result["monthly_usage_percent"])
         self.assertIsNone(result["monthly_reset_at"])
         self.assertNotIn("boom-fixture", json.dumps(result))
+
+    def test_ilmu_monthly_gauge_reads_the_subscription_entry(self):
+        """ILMU grants a ~30-day token cycle, so the gauge is monthly-only: no
+        primary or weekly window may exist, the entry's own numbers are the source
+        (the top-level tokensUsed was observed 0 while millions were used), and
+        top-up packs fold into the same pool."""
+        CLOCK = datetime(2026, 9, 20, tzinfo=timezone.utc)
+
+        def run(envelope, now=CLOCK):
+            with patch.object(pb, "_now", return_value=now):
+                return self.adapter("ilmu", envelope)
+
+        result = run(ilmu_envelope([ilmu_entry()]))
+        self.assertTrue(result["ok"])
+        # The wallet is the headline; the plan percentage lives in its own field.
+        self.assertEqual(result["value"], 8.25)
+        self.assertEqual(result["unit"], "MYR")
+        self.assertEqual(result["monthly_usage_percent"], 25.0)
+        self.assertEqual(result["monthly_reset_at"], ILMU_PERIOD_END)
+        self.assertEqual(result["renewal_at"], ILMU_PERIOD_END)
+        self.assertEqual(result["plan"], "Claw Starter")  # the provider's own name, verbatim
+        self.assertIsNone(result["primary_usage_percent"])
+        self.assertIsNone(result["weekly_usage_percent"])
+        self.assertFalse(result["limit_reached"])
+        # The detail is the subscription line only: the credit is the headline now, and
+        # repeating it in the detail is noise — so its absence is pinned.
+        self.assertEqual(result["detail"],
+                         "37.5M of 50M tokens left · resets 2026-10-12")
+        self.assertNotIn("RM", result["detail"])
+        # A cancelled plan says so beside a live period: it will not auto-renew.
+        cancelled = ilmu_entry(cancelledAt="2026-09-13T02:57:51.177255Z", autoRenew=False)
+        self.assertIn("plan cancelled (no auto-renew)", run(ilmu_envelope([cancelled]))["detail"])
+        # Top-up packs extend the same pool on both sides of the ratio.
+        packs = ilmu_entry(packTokensGranted=5_000_000, packTokensRemaining=5_000_000)
+        result = run(ilmu_envelope([packs]))
+        self.assertEqual(result["monthly_usage_percent"], 22.7)
+        self.assertIn("42.5M of 55M tokens left", result["detail"])
+        # A fully spent grant is a reached limit at 100%, not an absent gauge — and a
+        # spent plan does not touch the wallet headline.
+        spent = ilmu_entry(tokensUsed=50_000_000, tokensRemaining=0)
+        result = run(ilmu_envelope([spent]))
+        self.assertEqual(result["value"], 8.25)
+        self.assertEqual(result["monthly_usage_percent"], 100.0)
+        self.assertTrue(result["limit_reached"])
+        # An empty wallet is a real reading: 0 credit headlines, not an absent value.
+        result = run(ilmu_envelope([ilmu_entry()], payg={"data": {"available_myr": "0.00"}}))
+        self.assertEqual(result["value"], 0.0)
+        self.assertEqual(result["unit"], "MYR")
+        # A non-active entry before the active one must not mask it; a lone entry
+        # (every case above) keeps working.
+        stale = ilmu_entry(status="cancelled", planName="Claw Old", tokensRemaining=1)
+        result = run(ilmu_envelope([stale, ilmu_entry()]))
+        self.assertEqual(result["plan"], "Claw Starter")
+        self.assertEqual(result["value"], 8.25)
+        # Grant falls back tokenGrant -> top-level tokenLimit; left -> tokenBalance.
+        stripped = ilmu_entry()
+        del stripped["seatTokensGranted"], stripped["tokenGrant"], stripped["tokensRemaining"]
+        self.assertEqual(run(ilmu_envelope([stripped]))["monthly_usage_percent"], 25.0)
+        # No grant published at all: it is derived from used + left.
+        derived = ilmu_envelope([ilmu_entry()])
+        del derived["subscription"]["data"]["tokenLimit"]
+        del derived["subscription"]["data"]["tokenBalance"]
+        self.assertEqual(run(derived)["monthly_usage_percent"], 25.0)
+
+    def test_ilmu_percentage_never_outlives_its_period(self):
+        """Once the period ends, the figures may already belong to the next one, so
+        no gauge is published — and the detail says why, in words — while the wallet
+        keeps the headline. A non-active entry publishes no percentage either, and
+        no reset promise."""
+        CLOCK = datetime(2026, 9, 20, tzinfo=timezone.utc)
+        AFTER = datetime(2026, 10, 20, tzinfo=timezone.utc)
+
+        def run(envelope, now):
+            with patch.object(pb, "_now", return_value=now):
+                return self.adapter("ilmu", envelope)
+
+        ended = run(ilmu_envelope([ilmu_entry()]), AFTER)
+        self.assertTrue(ended["ok"])
+        # A dead period kills its gauge, not the wallet: the credit still headlines.
+        self.assertEqual(ended["value"], 8.25)
+        self.assertEqual(ended["unit"], "MYR")
+        self.assertIsNone(ended["monthly_usage_percent"])
+        self.assertFalse(ended["limit_reached"])
+        self.assertIn("plan period ended", ended["detail"])
+        self.assertNotIn("RM", ended["detail"])
+        inactive = run(ilmu_envelope([ilmu_entry(status="past_due")]), CLOCK)
+        self.assertIsNone(inactive["monthly_usage_percent"])
+        self.assertNotIn("resets", inactive["detail"])
+
+    def test_ilmu_route_failures_are_local(self):
+        """A missing subscription list is unavailable; a failing PAYG route only
+        demotes the headline to the plan percentage; a payload-authored error
+        string never speaks."""
+        CLOCK = datetime(2026, 9, 20, tzinfo=timezone.utc)
+
+        def run(envelope):
+            with patch.object(pb, "_now", return_value=CLOCK):
+                return self.adapter("ilmu", envelope)
+
+        for label, sub in (("no subscriptions key", {"data": {}}),
+                           ("empty list", {"data": {"subscriptions": []}}),
+                           ("non-dict entries", {"data": {"subscriptions": ["not-one"]}})):
+            with self.subTest(case=label):
+                result = run({"subscription": sub, "payg": None})
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error"], "provider data unavailable")
+        # A wallet-route failure must not cost the row: the headline falls back to the
+        # plan percentage, a number the provider really published.
+        result = run(ilmu_envelope([ilmu_entry()], payg=None))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["value"], 25.0)
+        self.assertEqual(result["unit"], "%")
+        self.assertEqual(result["monthly_usage_percent"], 25.0)
+        self.assertNotIn("RM", result["detail"])
+        # A foreign error string is replaced by the generic message.
+        result = run({"subscription": {"ok": False, "error": "auth.unauthenticated for seat 1"},
+                      "payg": None})
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "provider data unavailable")
+
+    def test_ilmu_cookie_reasons_survive_sanitisation(self):
+        """Both authored reasons must reach the card verbatim — its copy for each
+        depends on the exact string — and the cookie value itself never leaves."""
+        with patch.object(pb, "_key", return_value=None):
+            result = pb.ilmu()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "no console session cookie")
+
+        def denied(code):
+            def raise_it(url, headers, timeout=10.0):
+                cookies.append(headers["Cookie"])
+                raise urllib.error.HTTPError(url, code, "Unauthorized",
+                                             email.message.Message(), None)
+            return raise_it
+
+        cookies: list[str] = []
+        for code in (401, 403):
+            with self.subTest(code=code), \
+                 patch.object(pb, "_get", side_effect=denied(code)), \
+                 patch.object(pb, "_cached", side_effect=lambda key, fn, ttl=None: fn()):
+                result = pb.ilmu()
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error"], "console session expired - re-paste the cookie")
+                # Per run: the bare stored value is wrapped as the ilmu_session
+                # cookie for both routes, and nothing else escapes.
+                self.assertEqual(cookies, [f"ilmu_session={FIXTURE_VALUE}"] * 2)
+                cookies.clear()
 
     def test_missing_and_malformed_payloads(self):
         for provider in pb.ORDER:
